@@ -513,6 +513,12 @@ var KeyContactUpdateBody = dsl.Type("key-contact-update-body", func() {
 		dsl.Format(dsl.FormatEmail)
 		dsl.Example("john.doe@example.com")
 	})
+	dsl.Attribute("first_name", dsl.String, "Contact first name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's first name when omitted.", func() {
+		dsl.Example("John")
+	})
+	dsl.Attribute("last_name", dsl.String, "Contact last name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's last name when omitted.", func() {
+		dsl.Example("Doe")
+	})
 	dsl.Attribute("role", dsl.String, "Contact role designation", func() {
 		dsl.Example("Technical Contact")
 		dsl.Enum(constants.KeyContactRoles...)

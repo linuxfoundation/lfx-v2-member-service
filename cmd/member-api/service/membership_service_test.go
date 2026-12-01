@@ -82,6 +82,17 @@ func (s stubKeyContactWriterUC) Delete(_ context.Context, _ usecaseSvc.KeyContac
 	return s.err
 }
 
+// recordingKeyContactWriterUC captures the Update input so a test can assert what the handler forwarded.
+type recordingKeyContactWriterUC struct {
+	stubKeyContactWriterUC
+	got *usecaseSvc.KeyContactUpdateInput
+}
+
+func (r recordingKeyContactWriterUC) Update(_ context.Context, in usecaseSvc.KeyContactUpdateInput) (*model.KeyContact, error) {
+	*r.got = in
+	return r.kc, r.err
+}
+
 type stubOrgSettingsWriterUC struct {
 	settings *model.B2BOrgSettings
 	err      error
@@ -1081,6 +1092,32 @@ func TestDeleteKeyContact_MockReturnsNotImplemented(t *testing.T) {
 }
 
 // ─── Membership-alignment 404 tests (cross-membership checks stay in handler) ──
+
+// TestUpdateKeyContact_ForwardsNames verifies the handler passes first_name and
+// last_name through to the orchestrator, which uses them when the new email
+// resolves to an unknown address and a Salesforce Contact is created.
+func TestUpdateKeyContact_ForwardsNames(t *testing.T) {
+	var got usecaseSvc.KeyContactUpdateInput
+	svc := newTestSvc(withKeyContactWriterUC(recordingKeyContactWriterUC{
+		stubKeyContactWriterUC: stubKeyContactWriterUC{kc: &model.KeyContact{UID: "contact-role-1", UpdatedAt: time.Now()}},
+		got:                    &got,
+	}))
+	email, first, last := "new.person@example.com", "New", "Person"
+
+	_, err := svc.UpdateKeyContact(context.Background(), &membershipservice.UpdateKeyContactPayload{
+		UID:           "contact-role-1",
+		MembershipUID: "11111111-1111-1111-1111-111111111111",
+		Email:         &email,
+		FirstName:     &first,
+		LastName:      &last,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, got.FirstName)
+	require.NotNil(t, got.LastName)
+	assert.Equal(t, "New", *got.FirstName)
+	assert.Equal(t, "Person", *got.LastName)
+}
 
 // TestUpdateKeyContact_MembershipMismatch verifies that UpdateKeyContact returns 404
 // when the contact UID does not belong to the supplied membership_uid.

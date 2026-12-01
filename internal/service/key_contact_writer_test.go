@@ -639,6 +639,72 @@ func (w *countingKeyContactWriter) DeleteKeyContact(ctx context.Context, members
 	return w.MockKeyContactWriterWithOK.DeleteKeyContact(ctx, membershipUID, uid)
 }
 
+// nameCapturingKeyContactWriter records the KeyContactInput passed to UpdateKeyContact.
+type nameCapturingKeyContactWriter struct {
+	mock.MockKeyContactWriterWithOK
+	got model.KeyContactInput
+}
+
+func (w *nameCapturingKeyContactWriter) UpdateKeyContact(ctx context.Context, uid string, input model.KeyContactInput) (*model.KeyContact, error) {
+	w.got = input
+	return w.MockKeyContactWriterWithOK.UpdateKeyContact(ctx, uid, input)
+}
+
+func TestKeyContactWriter_Update_EmailChange_NamesForwardedToWriter(t *testing.T) {
+	// A replacement with first/last name must reach the Salesforce writer so a
+	// new Contact created for an unknown email carries the new person's name
+	// rather than the previous holder's.
+	newEmail, first, last := "new.person@example.com", "New", "Person"
+	kc := &model.KeyContact{
+		UID: testKCUID, MembershipUID: testMembershipUID, B2BOrgUID: testOrgSFID,
+		Email: "old@example.com", FirstName: "Old", LastName: "Holder", Status: "Active", Role: "Representative/Voting Contact",
+	}
+	cw := &nameCapturingKeyContactWriter{}
+	w := svc.NewKeyContactWriter(
+		svc.WithKCStorage(newSeededStorage(kc)),
+		svc.WithKCWriter(cw),
+		svc.WithKCProjectMembershipReader(&seededPMReader{pm: &model.ProjectMembership{}}),
+		svc.WithKCPublisher(&trackingPublisher{}),
+		svc.WithKCUserReader(userReaderFunc(func(_ context.Context, _ string) (string, error) { return "", nil })),
+		svc.WithKCOrgSettings(&spyOrgSettings{}),
+	)
+
+	_, err := w.Update(context.Background(), svc.KeyContactUpdateInput{
+		MembershipUID: testMembershipUID, UID: testKCUID,
+		Email: &newEmail, FirstName: &first, LastName: &last,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "New", cw.got.FirstName)
+	assert.Equal(t, "Person", cw.got.LastName)
+}
+
+func TestKeyContactWriter_Update_EmailChange_NoNames_FallsBackToCurrentNames(t *testing.T) {
+	// Behavior is unchanged when the caller omits names.
+	newEmail := "new.person@example.com"
+	kc := &model.KeyContact{
+		UID: testKCUID, MembershipUID: testMembershipUID, B2BOrgUID: testOrgSFID,
+		Email: "old@example.com", FirstName: "Old", LastName: "Holder", Status: "Active", Role: "Representative/Voting Contact",
+	}
+	cw := &nameCapturingKeyContactWriter{}
+	w := svc.NewKeyContactWriter(
+		svc.WithKCStorage(newSeededStorage(kc)),
+		svc.WithKCWriter(cw),
+		svc.WithKCProjectMembershipReader(&seededPMReader{pm: &model.ProjectMembership{}}),
+		svc.WithKCPublisher(&trackingPublisher{}),
+		svc.WithKCUserReader(userReaderFunc(func(_ context.Context, _ string) (string, error) { return "", nil })),
+		svc.WithKCOrgSettings(&spyOrgSettings{}),
+	)
+
+	_, err := w.Update(context.Background(), svc.KeyContactUpdateInput{
+		MembershipUID: testMembershipUID, UID: testKCUID, Email: &newEmail,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "Old", cw.got.FirstName)
+	assert.Equal(t, "Holder", cw.got.LastName)
+}
+
 // ── Org-dashboard provisioning tests (Tasks 4, 5, 6) ─────────────────────────
 
 const testOrgSFID = "001000000000000AAA"

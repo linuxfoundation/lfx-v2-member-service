@@ -932,6 +932,14 @@ type UpdateKeyContactPayload struct {
 	IfMatch *string
 	// Contact email address; normalized to lowercase before update
 	Email *string
+	// Contact first name. Only used when the email change resolves to an unknown
+	// address and a new Salesforce Contact is created; ignored if the Contact
+	// already exists. Defaults to the current contact's first name when omitted.
+	FirstName *string
+	// Contact last name. Only used when the email change resolves to an unknown
+	// address and a new Salesforce Contact is created; ignored if the Contact
+	// already exists. Defaults to the current contact's last name when omitted.
+	LastName *string
 	// Contact role designation
 	Role *string
 	// Role record status, e.g. 'Active'

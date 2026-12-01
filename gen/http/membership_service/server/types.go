@@ -123,6 +123,14 @@ type CreateKeyContactRequestBody struct {
 type UpdateKeyContactRequestBody struct {
 	// Contact email address; normalized to lowercase before update
 	Email *string `form:"email,omitempty" json:"email,omitempty" xml:"email,omitempty"`
+	// Contact first name. Only used when the email change resolves to an unknown
+	// address and a new Salesforce Contact is created; ignored if the Contact
+	// already exists. Defaults to the current contact's first name when omitted.
+	FirstName *string `form:"first_name,omitempty" json:"first_name,omitempty" xml:"first_name,omitempty"`
+	// Contact last name. Only used when the email change resolves to an unknown
+	// address and a new Salesforce Contact is created; ignored if the Contact
+	// already exists. Defaults to the current contact's last name when omitted.
+	LastName *string `form:"last_name,omitempty" json:"last_name,omitempty" xml:"last_name,omitempty"`
 	// Contact role designation
 	Role *string `form:"role,omitempty" json:"role,omitempty" xml:"role,omitempty"`
 	// Role record status, e.g. 'Active'
@@ -6100,6 +6108,8 @@ func NewCreateKeyContactPayload(body *CreateKeyContactRequestBody, membershipUID
 func NewUpdateKeyContactPayload(body *UpdateKeyContactRequestBody, membershipUID string, uid string, version *string, bearerToken *string, ifMatch *string) *membershipservice.UpdateKeyContactPayload {
 	v := &membershipservice.UpdateKeyContactPayload{
 		Email:          body.Email,
+		FirstName:      body.FirstName,
+		LastName:       body.LastName,
 		Role:           body.Role,
 		Status:         body.Status,
 		BoardMember:    body.BoardMember,
