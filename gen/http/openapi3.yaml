@@ -2850,6 +2850,8 @@ paths:
                         example:
                             board_member: false
                             email: john.doe@example.com
+                            first_name: John
+                            last_name: Doe
                             primary_contact: false
                             role: Technical Contact
                             send_invite: true
@@ -3662,6 +3664,14 @@ components:
                     description: Contact email address; normalized to lowercase before update
                     example: john.doe@example.com
                     format: email
+                first_name:
+                    type: string
+                    description: Contact first name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's first name when omitted.
+                    example: John
+                last_name:
+                    type: string
+                    description: Contact last name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's last name when omitted.
+                    example: Doe
                 primary_contact:
                     type: boolean
                     description: Whether this is the primary contact for the membership
@@ -3700,6 +3710,8 @@ components:
             example:
                 board_member: false
                 email: john.doe@example.com
+                first_name: John
+                last_name: Doe
                 primary_contact: false
                 role: Technical Contact
                 send_invite: true
@@ -4329,6 +4341,14 @@ components:
                     description: Contact email address; normalized to lowercase before update
                     example: john.doe@example.com
                     format: email
+                first_name:
+                    type: string
+                    description: Contact first name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's first name when omitted.
+                    example: John
+                last_name:
+                    type: string
+                    description: Contact last name. Only used when the email change resolves to an unknown address and a new Salesforce Contact is created; ignored if the Contact already exists. Defaults to the current contact's last name when omitted.
+                    example: Doe
                 primary_contact:
                     type: boolean
                     description: Whether this is the primary contact for the membership
@@ -4366,6 +4386,8 @@ components:
             example:
                 board_member: false
                 email: john.doe@example.com
+                first_name: John
+                last_name: Doe
                 primary_contact: false
                 role: Technical Contact
                 send_invite: true

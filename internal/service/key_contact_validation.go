@@ -77,6 +77,20 @@ func (o *keyContactWriterOrchestrator) normalizeAndValidateUpdate(
 	if in.Email != nil {
 		*in.Email = strings.ToLower(strings.TrimSpace(*in.Email))
 	}
+	// Same rule as create: names are trimmed and never blank. A supplied name is only used when the
+	// new email creates a Contact, and Salesforce rejects a Contact with no last name.
+	if in.FirstName != nil {
+		*in.FirstName = strings.TrimSpace(*in.FirstName)
+		if *in.FirstName == "" {
+			return pkgerrors.NewValidation("first_name must not be empty")
+		}
+	}
+	if in.LastName != nil {
+		*in.LastName = strings.TrimSpace(*in.LastName)
+		if *in.LastName == "" {
+			return pkgerrors.NewValidation("last_name must not be empty")
+		}
+	}
 
 	newRole := current.Role
 	if in.Role != nil {

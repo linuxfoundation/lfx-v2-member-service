@@ -390,6 +390,8 @@ func (s *membershipServicesrvc) UpdateKeyContact(ctx context.Context, p *members
 		MembershipUID:  p.MembershipUID,
 		UID:            p.UID,
 		Email:          p.Email,
+		FirstName:      p.FirstName,
+		LastName:       p.LastName,
 		Title:          p.Title,
 		Role:           p.Role,
 		Status:         p.Status,
