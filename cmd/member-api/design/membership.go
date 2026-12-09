@@ -757,8 +757,10 @@ var _ = dsl.Service("membership-service", func() {
 		dsl.Description("Update a key contact. " +
 			"Update semantics: partial merge, not a full replace -- only the fields present in the request body are changed and omitted (nil) fields are left as stored. " +
 			"A request that sets no fields is a no-op and returns the current record. " +
-			"first_name, last_name and title are only applied when an email change resolves to an unknown address and a new contact is created, and are ignored otherwise. " +
-			"Exception to the omitted-fields rule: when such an email change creates a new contact, an omitted first_name or last_name is copied from the current contact, but an omitted title is not copied and the new contact is created with an empty title. " +
+			"first_name, last_name and title are not stored on the key contact itself: they are read from the linked Contact record and are only applied when an email change resolves to an unknown address and a new Contact is created; they are ignored otherwise. " +
+			"Exception to the omitted-fields rule: an email change re-links the key contact to the Contact that the new email resolves to, so the first_name, last_name and title returned afterwards are those of that Contact. " +
+			"If it is an existing Contact, its own first_name, last_name and title replace the previous values (the request's values are ignored). " +
+			"If a new Contact is created, an omitted first_name or last_name is copied from the current contact, but an omitted title is not copied and the new Contact is created with an empty title. " +
 			"If-Match is optional: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current ETag (stale or otherwise non-matching) the request returns 412 Precondition Failed. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
