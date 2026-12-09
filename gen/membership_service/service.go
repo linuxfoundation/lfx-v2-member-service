@@ -26,7 +26,20 @@ type Service interface {
 	// Find the Salesforce Account by website domain or create it as a Company
 	// Account, then register it as a B2B organization
 	FindOrCreateB2bOrg(context.Context, *FindOrCreateB2bOrgPayload) (res *FindOrCreateB2bOrgResult, err error)
-	// Update a B2B organization
+	// Update a B2B organization. Update semantics: partial merge, not a full
+	// replace -- only the fields present in the request body are changed and
+	// omitted fields are left as stored. Empty-string values for name,
+	// description, phone, website, primary_domain, logo_url, industry and sector
+	// are treated as omitted; only crunch_base_url (empty string) clears a value.
+	// A request is a no-op, returning the current record, only when it supplies no
+	// non-empty string field and neither crunch_base_url nor number_of_employees
+	// (an empty crunch_base_url clears the stored value and number_of_employees 0
+	// is written, so both count as changes); re-sending the stored values is not a
+	// no-op. If-Match is optional: when absent the write is applied
+	// unconditionally (a missing value never returns 428); when present and not
+	// equal to the current ETag (stale or otherwise non-matching) the request
+	// returns 412 Precondition Failed. The response carries the new ETag and
+	// Last-Modified headers.
 	UpdateB2bOrg(context.Context, *UpdateB2bOrgPayload) (res *UpdateB2bOrgResult, err error)
 	// Upload a B2B organization logo (PNG/JPEG/SVG, max 2MB) to object storage and
 	// set it as the org's logo URL. The request body is the raw logo image bytes
@@ -43,7 +56,16 @@ type Service interface {
 	// Get the access-control settings (writers and auditors) for a B2B organization
 	GetB2bOrgSettings(context.Context, *GetB2bOrgSettingsPayload) (res *GetB2bOrgSettingsResult, err error)
 	// Replace the writers and/or auditors list on a B2B organization (full-replace
-	// semantics)
+	// semantics). Update semantics: full replace per list, merge across lists -- a
+	// list that is present replaces the stored list in full (an explicit empty
+	// list clears it), while a list that is omitted keeps the stored list
+	// unchanged. A request that omits both lists is a no-op. If-Match is optional:
+	// when absent the write is applied unconditionally (a missing value never
+	// returns 428); when present and not equal to the current ETag (stale or
+	// otherwise non-matching) the request returns 412 Precondition Failed.
+	// If-Match sent when no settings record exists yet also returns 412. A
+	// concurrent write detected at persist time returns 409 Conflict. The response
+	// carries the new ETag and Last-Modified headers.
 	UpdateB2bOrgSettings(context.Context, *UpdateB2bOrgSettingsPayload) (res *UpdateB2bOrgSettingsResult, err error)
 	// Add (invite) a single principal to a B2B organization's writers or auditors.
 	// Per-principal merge: existing members are preserved; the new entry lands as
@@ -51,7 +73,18 @@ type Service interface {
 	AddB2bOrgSettingsUser(context.Context, *AddB2bOrgSettingsUserPayload) (res *AddB2bOrgSettingsUserResult, err error)
 	// Change a single principal's role (writer⇄auditor) on a B2B organization.
 	// Per-principal merge: the principal's username and invite lifecycle are
-	// preserved; all other members are untouched.
+	// preserved; all other members are untouched. Update semantics: targeted
+	// action, not a full replace -- it moves one principal (identified by the
+	// email path parameter) to the role in the request body; every other principal
+	// is left as stored, and a request that asks for the role the principal
+	// already holds is a no-op unless the email appears more than once across
+	// either list, in which case the duplicates are collapsed and the record is
+	// written. If-Match is optional: when absent the write is applied
+	// unconditionally (a missing value never returns 428); when present and not
+	// equal to the current ETag (stale or otherwise non-matching) the request
+	// returns 412 Precondition Failed. A concurrent write or a change that would
+	// remove the last Admin returns 409 Conflict. The response carries the new
+	// ETag and Last-Modified headers.
 	UpdateB2bOrgSettingsUserRole(context.Context, *UpdateB2bOrgSettingsUserRolePayload) (res *UpdateB2bOrgSettingsUserRoleResult, err error)
 	// Remove a single principal's access (revoke an accepted grant or cancel a
 	// pending invite) from a B2B organization. Per-principal merge: all other
@@ -68,7 +101,24 @@ type Service interface {
 	GetKeyContact(context.Context, *GetKeyContactPayload) (res *GetKeyContactResult, err error)
 	// Create a new key contact
 	CreateKeyContact(context.Context, *CreateKeyContactPayload) (res *CreateKeyContactResult, err error)
-	// Update a key contact
+	// Update a key contact. Update semantics: partial merge, not a full replace --
+	// only the fields present in the request body are changed and omitted (nil)
+	// fields are left as stored. A request that sets no fields is a no-op and
+	// returns the current record. first_name, last_name and title are not stored
+	// on the key contact itself: they are read from the linked Contact record and
+	// are only applied when an email change resolves to an unknown address and a
+	// new Contact is created; they are ignored otherwise. Exception to the
+	// omitted-fields rule: an email change re-links the key contact to the Contact
+	// that the new email resolves to, so the first_name, last_name and title
+	// returned afterwards are those of that Contact. If it is an existing Contact,
+	// its own first_name, last_name and title replace the previous values (the
+	// request's values are ignored). If a new Contact is created, an omitted
+	// first_name or last_name is copied from the current contact, but an omitted
+	// title is not copied and the new Contact is created with an empty title.
+	// If-Match is optional: when absent the write is applied unconditionally (a
+	// missing value never returns 428); when present and not equal to the current
+	// ETag (stale or otherwise non-matching) the request returns 412 Precondition
+	// Failed. The response carries the new ETag and Last-Modified headers.
 	UpdateKeyContact(context.Context, *UpdateKeyContactPayload) (res *UpdateKeyContactResult, err error)
 	// Delete a key contact
 	DeleteKeyContact(context.Context, *DeleteKeyContactPayload) (err error)
@@ -86,7 +136,15 @@ type Service interface {
 	DebugVars(context.Context) (res []byte, err error)
 	// Create a new workspace within a b2b_org. Name must be unique within the org.
 	CreateB2bOrgWorkspace(context.Context, *CreateB2bOrgWorkspacePayload) (res *CreateB2bOrgWorkspaceResult, err error)
-	// Rename an existing workspace. Name must be unique within the org.
+	// Rename an existing workspace. Name must be unique within the org. Update
+	// semantics: targeted rename, not a full replace -- only the workspace name is
+	// changed and the org's other workspaces are preserved. If-Match is optional
+	// and is compared against the ETag of the org's whole workspace registry, not
+	// of the single workspace: when absent the write is applied unconditionally (a
+	// missing value never returns 428); when present and not equal to the current
+	// registry ETag the request returns 412 Precondition Failed. A name that
+	// duplicates another workspace in the org or a concurrent modification returns
+	// 409 Conflict. The response carries the new ETag and Last-Modified headers.
 	UpdateB2bOrgWorkspace(context.Context, *UpdateB2bOrgWorkspacePayload) (res *UpdateB2bOrgWorkspaceResult, err error)
 	// Delete a workspace and all its project associations (cascade delete).
 	DeleteB2bOrgWorkspace(context.Context, *DeleteB2bOrgWorkspacePayload) (err error)

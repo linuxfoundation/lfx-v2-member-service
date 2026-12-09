@@ -21,6 +21,8 @@ For the broader development reference (Makefile targets, JWT/Heimdall flow, Open
 
 1. **Update the Goa design** in `cmd/member-api/design/membership.go`. Add the new `Method` block with payload, result, and HTTP binding. Declare `dsl.Security(JWTAuth)` unless the endpoint is intentionally public (none currently are).
 
+   A new or changed `PUT` or `PATCH` must state in its Goa description whether it is a full replace, a merge, or a targeted action (and describe a targeted action's actual effects), and must declare its `If-Match` behavior. New endpoints on v2-owned resources use 412 for a stale value and 428 for a missing one; an existing endpoint states the status codes it returns today (member-service returns 412 and treats `If-Match` as optional). See CLAUDE.md "Update semantics (PUT, PATCH, ETag)".
+
 2. **Regenerate the API layer**:
 
    ```bash
