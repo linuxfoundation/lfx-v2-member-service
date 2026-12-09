@@ -31,11 +31,12 @@ type Service interface {
 	// omitted fields are left as stored. Empty-string values for name,
 	// description, phone, website, primary_domain, logo_url, industry and sector
 	// are treated as omitted; only crunch_base_url (empty string) clears a value.
-	// A request that changes nothing is a no-op and returns the current record.
-	// If-Match is optional: when absent the write is applied unconditionally (a
-	// missing value never returns 428); when present and not equal to the current
-	// ETag (stale or otherwise non-matching) the request returns 412 Precondition
-	// Failed. The response carries the new ETag and Last-Modified headers.
+	// A request that supplies no non-empty field is a no-op and returns the
+	// current record; re-sending the stored values is not a no-op. If-Match is
+	// optional: when absent the write is applied unconditionally (a missing value
+	// never returns 428); when present and not equal to the current ETag (stale or
+	// otherwise non-matching) the request returns 412 Precondition Failed. The
+	// response carries the new ETag and Last-Modified headers.
 	UpdateB2bOrg(context.Context, *UpdateB2bOrgPayload) (res *UpdateB2bOrgResult, err error)
 	// Upload a B2B organization logo (PNG/JPEG/SVG, max 2MB) to object storage and
 	// set it as the org's logo URL. The request body is the raw logo image bytes
@@ -73,12 +74,13 @@ type Service interface {
 	// action, not a full replace -- it moves one principal (identified by the
 	// email path parameter) to the role in the request body; every other principal
 	// is left as stored, and a request that asks for the role the principal
-	// already holds is a no-op. If-Match is optional: when absent the write is
-	// applied unconditionally (a missing value never returns 428); when present
-	// and not equal to the current ETag (stale or otherwise non-matching) the
-	// request returns 412 Precondition Failed. A concurrent write or a change that
-	// would remove the last Admin returns 409 Conflict. The response carries the
-	// new ETag and Last-Modified headers.
+	// already holds is a no-op unless the email appears in both lists, in which
+	// case the duplicates are collapsed and the record is written. If-Match is
+	// optional: when absent the write is applied unconditionally (a missing value
+	// never returns 428); when present and not equal to the current ETag (stale or
+	// otherwise non-matching) the request returns 412 Precondition Failed. A
+	// concurrent write or a change that would remove the last Admin returns 409
+	// Conflict. The response carries the new ETag and Last-Modified headers.
 	UpdateB2bOrgSettingsUserRole(context.Context, *UpdateB2bOrgSettingsUserRolePayload) (res *UpdateB2bOrgSettingsUserRoleResult, err error)
 	// Remove a single principal's access (revoke an accepted grant or cancel a
 	// pending invite) from a B2B organization. Per-principal merge: all other
