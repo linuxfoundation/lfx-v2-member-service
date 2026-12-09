@@ -122,7 +122,7 @@ make build
 
 `make apigen` writes generated files under `gen/`; never hand-edit `gen/`.
 
-Also confirm any new or changed `PUT` or `PATCH` states full-replace or merge and its `If-Match` behavior in its Goa description (CLAUDE.md "Update semantics (PUT, PATCH, ETag)").
+Also confirm any new or changed `PUT` or `PATCH` states its semantics (full replace, merge, or targeted action) and its `If-Match` behavior in its Goa description (CLAUDE.md "Update semantics (PUT, PATCH, ETag)").
 
 ## Check 5 - Tests
 
