@@ -316,6 +316,14 @@ API is defined in `cmd/member-api/design/` (`membership.go` for endpoints, `type
 4. Add tests for the new endpoint
 5. Update Heimdall ruleset in `charts/lfx-v2-member-service/templates/ruleset.yaml`
 
+## Update semantics (PUT, PATCH, ETag)
+
+Platform policy: [V2 update semantics: PUT, PATCH, and ETag](https://github.com/linuxfoundation/lfx-skills/blob/main/skills/lfx-platform-architecture/references/update-semantics-policy.md).
+
+A new or changed `PUT` or `PATCH` must state full-replace or merge in its Goa description and declare its `If-Match` behavior (412 for a stale value, 428 for a missing one on v2-owned resources).
+
+Today member-service returns 412 for a stale `If-Match`, treats `If-Match` as optional (a missing value writes unconditionally and never returns 428), and its existing `PUT` endpoints are merges or targeted actions rather than full replaces. Each endpoint's Goa description states its exact behavior; changing any of it is a breaking change.
+
 ## NATS Storage
 
 The service uses five NATS KV buckets.

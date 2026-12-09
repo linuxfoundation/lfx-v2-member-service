@@ -21,6 +21,8 @@ For the broader development reference (Makefile targets, JWT/Heimdall flow, Open
 
 1. **Update the Goa design** in `cmd/member-api/design/membership.go`. Add the new `Method` block with payload, result, and HTTP binding. Declare `dsl.Security(JWTAuth)` unless the endpoint is intentionally public (none currently are).
 
+   For a new or changed `PUT` or `PATCH`, state full-replace or merge in the method description and declare its `If-Match` behavior (412 stale, 428 missing on v2-owned resources); see CLAUDE.md "Update semantics (PUT, PATCH, ETag)".
+
 2. **Regenerate the API layer**:
 
    ```bash

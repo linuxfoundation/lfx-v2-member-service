@@ -175,7 +175,11 @@ var _ = dsl.Service("membership-service", func() {
 	})
 
 	dsl.Method("update-b2b-org", func() {
-		dsl.Description("Update a B2B organization")
+		dsl.Description("Update a B2B organization. " +
+			"Update semantics: partial merge, not a full replace -- only the fields present in the request body are changed and omitted fields are left as stored. " +
+			"Empty-string values for name, description, phone, website, primary_domain, logo_url, industry and sector are treated as omitted; only crunch_base_url (empty string) clears a value. " +
+			"A request that changes nothing is a no-op and returns the current record. " +
+			"If-Match is optional: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current ETag (stale or otherwise non-matching) the request returns 412 Precondition Failed. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
 
@@ -342,7 +346,10 @@ var _ = dsl.Service("membership-service", func() {
 	})
 
 	dsl.Method("update-b2b-org-settings", func() {
-		dsl.Description("Replace the writers and/or auditors list on a B2B organization (full-replace semantics)")
+		dsl.Description("Replace the writers and/or auditors list on a B2B organization (full-replace semantics). " +
+			"Update semantics: full replace per list, merge across lists -- a list that is present replaces the stored list in full (an explicit empty list clears it), while a list that is omitted keeps the stored list unchanged. " +
+			"A request that omits both lists is a no-op. " +
+			"If-Match is optional: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current ETag (stale or otherwise non-matching) the request returns 412 Precondition Failed. If-Match sent when no settings record exists yet also returns 412. A concurrent write detected at persist time returns 409 Conflict. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
 
@@ -442,7 +449,9 @@ var _ = dsl.Service("membership-service", func() {
 	})
 
 	dsl.Method("update-b2b-org-settings-user-role", func() {
-		dsl.Description("Change a single principal's role (writer⇄auditor) on a B2B organization. Per-principal merge: the principal's username and invite lifecycle are preserved; all other members are untouched.")
+		dsl.Description("Change a single principal's role (writer⇄auditor) on a B2B organization. Per-principal merge: the principal's username and invite lifecycle are preserved; all other members are untouched. " +
+			"Update semantics: targeted action, not a full replace -- it moves one principal (identified by the email path parameter) to the role in the request body; every other principal is left as stored, and a request that asks for the role the principal already holds is a no-op. " +
+			"If-Match is optional: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current ETag (stale or otherwise non-matching) the request returns 412 Precondition Failed. A concurrent write or a change that would remove the last Admin returns 409 Conflict. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
 
@@ -745,7 +754,11 @@ var _ = dsl.Service("membership-service", func() {
 	})
 
 	dsl.Method("update-key-contact", func() {
-		dsl.Description("Update a key contact")
+		dsl.Description("Update a key contact. " +
+			"Update semantics: partial merge, not a full replace -- only the fields present in the request body are changed and omitted (nil) fields are left as stored. " +
+			"A request that sets no fields is a no-op and returns the current record. " +
+			"first_name, last_name and title are only applied when an email change resolves to an unknown address and a new contact is created, and are ignored otherwise. " +
+			"If-Match is optional: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current ETag (stale or otherwise non-matching) the request returns 412 Precondition Failed. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
 
@@ -1003,7 +1016,10 @@ var _ = dsl.Service("membership-service", func() {
 	})
 
 	dsl.Method("update-b2b-org-workspace", func() {
-		dsl.Description("Rename an existing workspace. Name must be unique within the org.")
+		dsl.Description("Rename an existing workspace. Name must be unique within the org. " +
+			"Update semantics: targeted rename, not a full replace -- only the workspace name is changed and the org's other workspaces are preserved. " +
+			"If-Match is optional and is compared against the ETag of the org's whole workspace registry, not of the single workspace: when absent the write is applied unconditionally (a missing value never returns 428); when present and not equal to the current registry ETag the request returns 412 Precondition Failed. " +
+			"A name that duplicates another workspace in the org or a concurrent modification returns 409 Conflict. The response carries the new ETag and Last-Modified headers.")
 
 		dsl.Security(JWTAuth)
 
