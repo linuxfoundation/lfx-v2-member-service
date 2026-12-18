@@ -83,11 +83,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.salesforce.secrets.name }}
                   key: {{ .Values.salesforce.secrets.keys.username }}
+                  optional: true
             - name: SF_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.salesforce.secrets.name }}
                   key: {{ .Values.salesforce.secrets.keys.password }}
+                  optional: true
             - name: SF_SECURITY_TOKEN
               valueFrom:
                 secretKeyRef:
