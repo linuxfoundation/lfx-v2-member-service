@@ -203,6 +203,11 @@ func TestIsWellFormedLFUsername(t *testing.T) {
 		{"leading space", " jdoe", false},
 		{"trailing newline", "jdoe\n", false},
 		{"at sign", "a@b.org", false},
+		{"inner tab", "john\tdoe", false},
+		{"inner newline", "john\ndoe", false},
+		{"inner carriage return", "john\rdoe", false},
+		{"inner form feed", "john\fdoe", false},
+		{"inner vertical tab is accepted by OpenFGA", "john\vdoe", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

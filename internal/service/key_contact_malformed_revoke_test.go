@@ -5,9 +5,12 @@ package service_test
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"testing"
 
 	fgaconstants "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/constants"
+	fgatypes "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/types"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/mock"
@@ -75,7 +78,7 @@ func TestKeyContactWriter_Delete_MalformedReply_RevokesUnrecordedGrant(t *testin
 		{name: "padded", replies: map[string]string{oldEmail: " alice\n"}, want: []string{"alice"}},
 		{name: "inner space was never granted", replies: map[string]string{oldEmail: "john doe"}},
 		{name: "recorded pair is revoked too", replies: map[string]string{oldEmail: atSignReply}, grants: recorded,
-			want: []string{"alice", atSignReply}},
+			want: []string{atSignReply, "alice"}},
 		{name: "live sibling with the same reply keeps it", replies: map[string]string{oldEmail: atSignReply, newEmail: atSignReply},
 			siblings: []*model.KeyContact{sibling}},
 		{name: "live sibling with another reply does not", replies: map[string]string{oldEmail: atSignReply, newEmail: "bob@example.org"},
@@ -95,6 +98,164 @@ func TestKeyContactWriter_Delete_MalformedReply_RevokesUnrecordedGrant(t *testin
 
 			assert.Equal(t, tt.want, removedUsernames(t, pub))
 			assertNoMemberPut(t, pub)
+		})
+	}
+}
+
+// removeFailingPublisher fails the member_remove of the listed usernames.
+type removeFailingPublisher struct {
+	accessPayloadPublisher
+	failUsernames []string
+}
+
+func (p *removeFailingPublisher) Access(ctx context.Context, subject string, msg any) error {
+	if err := p.accessPayloadPublisher.Access(ctx, subject, msg); err != nil {
+		return err
+	}
+	if fgaMsg, ok := msg.(fgatypes.GenericFGAMessage); ok && fgaMsg.Operation == "member_remove" {
+		if data, ok := fgaMsg.Data.(fgatypes.GenericMemberData); ok && slices.Contains(p.failUsernames, data.Username) {
+			return assert.AnError
+		}
+	}
+	return nil
+}
+
+// The recorded grant is the contact's valid access: a malformed reply must not
+// get it revoked ahead of a Salesforce delete that can still be refused.
+func TestKeyContactWriter_Delete_MalformedReply_RefusedDeleteKeepsRecordedGrant(t *testing.T) {
+	current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+	pub := &accessPayloadPublisher{}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+		"kc-1": {MembershipUID: testMembershipUID, Username: "alice", Revision: 1}}}
+	w := svc.NewKeyContactWriter(
+		svc.WithKCStorage(newSeededStorage(current)),
+		svc.WithKCWriter(&failingKeyContactWriter{err: pkgerrors.NewUnexpected("salesforce refused the delete")}),
+		svc.WithKCProjectMembershipReader(&seededPMReader{pm: &model.ProjectMembership{UID: testMembershipUID}}),
+		svc.WithKCPublisher(pub),
+		svc.WithKCUserReader(replyReader(map[string]string{oldEmail: atSignReply})),
+		svc.WithKCGrantIndex(grants),
+		svc.WithKCSiblingReader(&mock.MockKeyContactsByMembershipReader{}),
+	)
+
+	require.Error(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{UID: "kc-1", MembershipUID: testMembershipUID}))
+
+	assert.Empty(t, removedUsernames(t, pub))
+	assert.Equal(t, "alice", grants.Entries["kc-1"].Username)
+}
+
+func TestKeyContactWriter_Delete_MalformedReply_FailedRevokeKeepsRetryAddress(t *testing.T) {
+	alice := port.KeyContactGrantRef{MembershipUID: testMembershipUID, Username: "alice"}
+	rejected := port.KeyContactGrantRef{MembershipUID: testMembershipUID, Username: atSignReply}
+	bob := port.KeyContactGrantRef{MembershipUID: testMembershipUID, Username: "bob"}
+	tests := []struct {
+		name       string
+		fail       []string
+		marker     *port.KeyContactGrantRef
+		wantLive   string
+		wantMarker *port.KeyContactGrantRef
+	}{
+		{name: "rejected username only", fail: []string{atSignReply}, wantMarker: &rejected},
+		{name: "recorded username only", fail: []string{"alice"}, wantLive: alice.Username},
+		{name: "both", fail: []string{"alice", atSignReply}, wantLive: alice.Username, wantMarker: &rejected},
+		{name: "an earlier marker holds the slot", fail: []string{atSignReply}, marker: &bob, wantMarker: &rejected},
+		{name: "an earlier marker that cannot be drained keeps the slot", fail: []string{atSignReply, "bob"}, marker: &bob, wantMarker: &bob},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+			pub := &removeFailingPublisher{failUsernames: tt.fail}
+			grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+				"kc-1": {MembershipUID: alice.MembershipUID, Username: alice.Username, Revision: 1, PendingRevoke: tt.marker}}}
+			w := newKCWriterWithSiblingReader(newSeededStorage(current), pub,
+				replyReader(map[string]string{oldEmail: atSignReply}), grants, &mock.MockKeyContactsByMembershipReader{})
+
+			require.Error(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{UID: "kc-1", MembershipUID: testMembershipUID}),
+				"a failed revoke must not be reported as done")
+
+			removed := removedUsernames(t, &pub.accessPayloadPublisher)
+			assert.Contains(t, removed, "alice")
+			assert.Contains(t, removed, atSignReply)
+			assert.Equal(t, tt.wantLive, grants.Entries["kc-1"].Username)
+			assert.Equal(t, tt.wantMarker, grants.Entries["kc-1"].PendingRevoke)
+		})
+	}
+}
+
+// putFailingGrantIndex fails Put for one uid.
+type putFailingGrantIndex struct {
+	*mock.MockKeyContactGrantIndex
+	failUID string
+}
+
+func (i *putFailingGrantIndex) Put(ctx context.Context, uid string, grant port.KeyContactGrant) error {
+	if uid == i.failUID {
+		return assert.AnError
+	}
+	return i.MockKeyContactGrantIndex.Put(ctx, uid, grant)
+}
+
+// A sibling justifies the recorded pair but cannot take ownership of it, so the
+// delete returns early: the rejected username must already be addressable.
+func TestKeyContactWriter_Delete_MalformedReply_FailedTransferKeepsRetryAddress(t *testing.T) {
+	current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+	pub := &removeFailingPublisher{failUsernames: []string{atSignReply}}
+	grants := &putFailingGrantIndex{failUID: "kc-2", MockKeyContactGrantIndex: &mock.MockKeyContactGrantIndex{
+		Entries: map[string]port.KeyContactGrant{"kc-1": {MembershipUID: testMembershipUID, Username: "alice", Revision: 1}}}}
+	w := svc.NewKeyContactWriter(
+		svc.WithKCStorage(newSeededStorage(current)),
+		svc.WithKCWriter(&countingKeyContactWriter{}),
+		svc.WithKCProjectMembershipReader(&seededPMReader{pm: &model.ProjectMembership{UID: testMembershipUID}}),
+		svc.WithKCPublisher(pub),
+		svc.WithKCUserReader(replyReader(map[string]string{oldEmail: atSignReply, newEmail: "alice"})),
+		svc.WithKCGrantIndex(grants),
+		svc.WithKCSiblingReader(&mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{
+			{UID: "kc-2", MembershipUID: testMembershipUID, Email: newEmail, Status: "Active"}}}),
+	)
+
+	require.Error(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{UID: "kc-1", MembershipUID: testMembershipUID}))
+
+	assert.Equal(t, []string{atSignReply}, removedUsernames(t, &pub.accessPayloadPublisher))
+	require.NotNil(t, grants.Entries["kc-1"].PendingRevoke)
+	assert.Equal(t, atSignReply, grants.Entries["kc-1"].PendingRevoke.Username)
+}
+
+func TestKeyContactWriter_Delete_MalformedReply_SiblingKeepsRejectedUsername(t *testing.T) {
+	current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+	pub := &accessPayloadPublisher{}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+		"kc-1": {MembershipUID: testMembershipUID, Username: "alice", Revision: 1},
+		"kc-2": {MembershipUID: testMembershipUID, Username: "bob", Revision: 1}}}
+	w := newKCWriterWithSiblingReader(newSeededStorage(current), pub,
+		replyReader(map[string]string{oldEmail: atSignReply, newEmail: atSignReply}), grants,
+		&mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{
+			{UID: "kc-2", MembershipUID: testMembershipUID, Email: newEmail, Status: "Active"}}})
+
+	require.NoError(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{UID: "kc-1", MembershipUID: testMembershipUID}))
+
+	assert.Equal(t, []string{"alice"}, removedUsernames(t, pub))
+	assertNoMemberPut(t, pub)
+	assert.Equal(t, "bob", grants.Entries["kc-2"].Username, "the sibling's own entry is untouched")
+	assert.NotContains(t, grants.Entries, "kc-1")
+}
+
+func TestCDCConsumer_ProjectRole_Upsert_Active_InnerWhitespace_KeepsRecordedGrant(t *testing.T) {
+	for _, reply := range []string{"john\tdoe", "john\ndoe", "john\rdoe", "john\fdoe"} {
+		t.Run(strconv.Quote(reply), func(t *testing.T) {
+			kc := &model.KeyContact{UID: sfid("kc-ws"), MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+			pub := &subjectCapturingPublisher{}
+			grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+				kc.UID: {MembershipUID: testMembershipUID, Username: "alice", Revision: 1}}}
+			consumer := newProjectRoleCDCConsumer(kc, pub,
+				svc.WithCDCUserReader(replyReader(map[string]string{oldEmail: reply})),
+				svc.WithCDCKeyContactGrantIndex(grants),
+				svc.WithCDCKeyContactsByMembershipReader(&mock.MockKeyContactsByMembershipReader{}),
+			)
+
+			require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", &fakeReplayStore{}))
+
+			assert.Empty(t, removedUsernames(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages}))
+			assert.False(t, pub.hasAccess(fgaconstants.GenericMemberPutSubject), "a malformed username must never be granted")
+			assert.Equal(t, "alice", grants.Entries[kc.UID].Username)
 		})
 	}
 }
