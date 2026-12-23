@@ -12,9 +12,11 @@ import (
 	indexerConstants "github.com/linuxfoundation/lfx-v2-indexer-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/etag"
+	"github.com/linuxfoundation/lfx-v2-member-service/pkg/redaction"
 )
 
 // Type aliases expose port interfaces under KC-specific names for use in tests.
@@ -763,9 +765,14 @@ const legacyAuth0UsernamePrefix = "auth0|"
 // resolveUsernameForContact returns the resolved username and whether the
 // lookup produced a definitive "no registered account" miss (as opposed to a
 // transport-level failure, which is not evidence the email is unregistered
-// and must not trigger a grant revoke).
+// and must not trigger a grant revoke). A stored or auth0|-stripped value that
+// is not a well-formed LF username (#1033) is unresolved: it returns "" so no
+// grant is made for it.
 func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Context, currentUsername, email string) (username string, definitiveMiss bool) {
 	if currentUsername != "" && !strings.HasPrefix(currentUsername, legacyAuth0UsernamePrefix) {
+		if !natspkg.IsWellFormedLFUsername(currentUsername) {
+			return "", false
+		}
 		return currentUsername, false
 	}
 	if email != "" {
@@ -775,15 +782,16 @@ func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Con
 				definitiveMiss = true
 			} else {
 				slog.WarnContext(ctx, "failed to resolve LFID username for key contact FGA",
-					"email", email, "error", err)
+					"email", redaction.RedactEmail(email), "error", err)
 			}
 		} else if resolved != "" {
 			return resolved, false
 		}
 	}
 	// Fallback when lookup is unavailable: strip the legacy auth0| prefix from safe-slug identifiers.
-	if strings.HasPrefix(currentUsername, legacyAuth0UsernamePrefix) {
-		return strings.TrimPrefix(currentUsername, legacyAuth0UsernamePrefix), definitiveMiss
+	if stripped := strings.TrimPrefix(currentUsername, legacyAuth0UsernamePrefix); stripped != currentUsername &&
+		natspkg.IsWellFormedLFUsername(stripped) {
+		return stripped, definitiveMiss
 	}
 	return "", definitiveMiss
 }

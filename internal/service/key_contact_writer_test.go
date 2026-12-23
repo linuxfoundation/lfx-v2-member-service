@@ -2154,6 +2154,104 @@ func TestKeyContactWriter_Update_EmailUnchangedBranch_TransientFailure_LeavesGra
 	assert.Empty(t, grants.Deletes, "the recorded grant must survive an inconclusive lookup")
 }
 
+// ── #1033: a username that is not a well-formed LF username is unresolved ───
+
+// putMessages returns the member_put payloads the publisher received.
+func putMessages(t *testing.T, p *accessPayloadPublisher) []fgatypes.GenericMemberData {
+	t.Helper()
+	var out []fgatypes.GenericMemberData
+	for _, msg := range p.accessMsgs {
+		fgaMsg, ok := msg.(fgatypes.GenericFGAMessage)
+		if !ok || fgaMsg.Operation != "member_put" {
+			continue
+		}
+		data, ok := fgaMsg.Data.(fgatypes.GenericMemberData)
+		require.True(t, ok)
+		out = append(out, data)
+	}
+	return out
+}
+
+// TestKeyContactWriter_MalformedUsername_SavedWithoutGrant covers #1033 on the
+// create and update paths: a malformed reply, a malformed stored username, and
+// a malformed auth0|-stripped value all leave the contact saved with no
+// username, no member_put, no recorded grant and no org-dashboard entry.
+func TestKeyContactWriter_MalformedUsername_SavedWithoutGrant(t *testing.T) {
+	pm := &model.ProjectMembership{UID: testMembershipUID, B2BOrgUID: testOrgSFID}
+	malformedReply := userReaderFunc(func(_ context.Context, _ string) (string, error) {
+		return "", malformedUsernameErr()
+	})
+	newWriter := func(storage svc.MemberStorageReader, pub *accessPayloadPublisher, reader userReaderFunc, grants port.KeyContactGrantIndex, spy *spyOrgSettings) svc.KeyContactWriter {
+		return svc.NewKeyContactWriter(
+			svc.WithKCStorage(storage),
+			svc.WithKCWriter(mock.NewMockKeyContactWriterWithOK()),
+			svc.WithKCProjectMembershipReader(&seededPMReader{pm: pm}),
+			svc.WithKCPublisher(pub),
+			svc.WithKCUserReader(reader),
+			svc.WithKCGrantIndex(grants),
+			svc.WithKCOrgSettings(spy),
+		)
+	}
+	assertNoGrant := func(t *testing.T, pub *accessPayloadPublisher, grants *mock.MockKeyContactGrantIndex, spy *spyOrgSettings) {
+		t.Helper()
+		assert.Empty(t, putMessages(t, pub), "no member_put may carry a malformed username")
+		assert.Empty(t, grants.Puts, "no grant may be recorded")
+		assert.Empty(t, spy.adds, "no org-dashboard entry may be provisioned")
+	}
+
+	t.Run("create with a malformed reply", func(t *testing.T) {
+		pub := &accessPayloadPublisher{}
+		grants := &mock.MockKeyContactGrantIndex{}
+		spy := &spyOrgSettings{}
+		created, err := newWriter(newSeededStorage(), pub, malformedReply, grants, spy).Create(context.Background(), svc.KeyContactCreateInput{
+			MembershipUID: testMembershipUID, FirstName: "John", LastName: "Doe",
+			Email: "spaced@example.com", Role: "Technical Contact",
+		})
+		require.NoError(t, err, "the key contact is saved")
+		require.NotNil(t, created)
+		assert.Empty(t, created.Username)
+		assertNoGrant(t, pub, grants, spy)
+	})
+
+	for _, tc := range []struct {
+		name            string
+		currentUsername string
+		reader          userReaderFunc
+	}{
+		{
+			name:            "update with a malformed stored username",
+			currentUsername: "john doe",
+			reader: userReaderFunc(func(_ context.Context, _ string) (string, error) {
+				return "jdoe", nil
+			}),
+		},
+		{
+			name:            "update with a malformed auth0|-stripped username",
+			currentUsername: "auth0|john doe",
+			reader:          malformedReply,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := &model.KeyContact{
+				UID: testKCUID, MembershipUID: testMembershipUID,
+				Email: "spaced@example.com", Username: tc.currentUsername,
+				Role: "role-a", Status: "Active", UpdatedAt: time.Now(),
+			}
+			pub := &accessPayloadPublisher{}
+			grants := &mock.MockKeyContactGrantIndex{}
+			spy := &spyOrgSettings{}
+			newRole := "role-b"
+			updated, err := newWriter(newSeededStorage(current), pub, tc.reader, grants, spy).Update(context.Background(), svc.KeyContactUpdateInput{
+				MembershipUID: testMembershipUID, UID: testKCUID, Role: &newRole,
+			})
+			require.NoError(t, err, "the key contact is saved")
+			require.NotNil(t, updated)
+			assert.Empty(t, updated.Username)
+			assertNoGrant(t, pub, grants, spy)
+		})
+	}
+}
+
 // ── X1: index-fallback username must not accept email-only justification ────
 
 // TestKeyContactWriter_Delete_IndexFallbackUsername_SameEmailSiblingDoesNotJustify

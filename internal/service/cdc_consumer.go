@@ -20,12 +20,12 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	fgaconstants "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/constants"
 	fgatypes "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/types"
 	indexerConstants "github.com/linuxfoundation/lfx-v2-indexer-service/pkg/constants"
 
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/sfuuid"
@@ -176,8 +176,8 @@ func WithCDCRepairStore(s port.CDCRepairStore) CDCConsumerOption {
 
 // WithCDCKeyContactGrantIndex injects the durable record of published
 // key_contact FGA grants. When set, upserts record the grant they publish and
-// deletes use it to address the revoke; when nil, a delete falls back to the
-// unaddressable remove that predates the index.
+// deletes use it to address the revoke; when nil, a delete has no address and
+// publishes no revoke.
 // WithCDCB2BOrgSettingsReader injects the org-settings reader used to rebuild
 // per-user writer and auditor grants when Salesforce restores a deleted org.
 // The settings record is the authoritative source for those principals and is
@@ -1651,15 +1651,19 @@ func (o *CDCConsumer) restoreKeyContactGrants(
 				continue
 			}
 			username, usernameErr := o.userReader.UsernameByEmail(ctx, contact.Email)
-			if usernameErr != nil {
-				if !pkgerrors.IsNotFound(usernameErr) {
-					slog.WarnContext(ctx, "cdc: resolve LFID for restored key_contact failed",
-						"uid", contact.UID, "error", usernameErr)
-					restoreErr = errors.Join(restoreErr,
-						fmt.Errorf("resolve LFID for restored key_contact %s: %w", contact.UID, usernameErr))
-				}
-			} else {
+			switch {
+			case usernameErr == nil:
 				contact.Username = username
+			case errors.Is(usernameErr, natspkg.ErrMalformedUsername):
+				// Left unresolved like a miss (#1033): redelivery gets the same
+				// reply, so holding the cursor for it would block the stream.
+				slog.WarnContext(ctx, "cdc: restored key_contact LFID reply is not a well-formed username — skipped",
+					"uid", contact.UID, "error", usernameErr)
+			case !pkgerrors.IsNotFound(usernameErr):
+				slog.WarnContext(ctx, "cdc: resolve LFID for restored key_contact failed",
+					"uid", contact.UID, "error", usernameErr)
+				restoreErr = errors.Join(restoreErr,
+					fmt.Errorf("resolve LFID for restored key_contact %s: %w", contact.UID, usernameErr))
 			}
 		}
 		if contact.Username == "" && !strings.EqualFold(contact.Status, constants.RoleStatusInactive) {
@@ -2051,22 +2055,13 @@ func (o *CDCConsumer) handleProjectRoleDelete(ctx context.Context, uid string, l
 		o.evictKeyContactGroupCache(ctx, grant.MembershipUID)
 	}
 	if !found || ((grant.MembershipUID == "" || grant.Username == "") && grant.PendingRevoke == nil) {
-		// Pre-index contact, or a grant that was never recorded. Retained for
-		// parity with the behaviour that predates the index, though fga-sync
-		// rejects a remove with an empty username without cleaning anything up:
-		// this contact's grant, if any, is already dangling either way.
-		removeMsg := BuildKeyContactFGARemoveMessage(uid, "")
+		// Pre-index contact, or a grant that was never recorded: there is no
+		// username to address a revoke with, and fga-sync rejects a member_remove
+		// without one, so none is published (#2447). Any grant this contact had
+		// is left dangling; fga_revoke_failed_dangling_tuple=true flags it for a
+		// targeted FGA cleanup, which /admin/reindex cannot do.
 		slog.WarnContext(ctx, "cdc: key_contact delete has no recorded grant — revoke cannot be addressed",
 			"uid", uid, "fga_revoke_failed_dangling_tuple", true)
-		if err := o.publisher.Access(ctx, fgaconstants.GenericMemberRemoveSubject, removeMsg); err != nil {
-			// fga_revoke_failed_dangling_tuple=true signals a dangling FGA tuple:
-			// the key_contact was deleted in Salesforce but the FGA relation was not
-			// revoked. Unlike publish_failed_for_backfill_repair, this cannot be
-			// recovered by /admin/reindex — requires a targeted FGA sync or
-			// re-sending the remove message manually.
-			slog.ErrorContext(ctx, "cdc: key_contact delete FGA revoke failed — dangling tuple requires manual cleanup",
-				"uid", uid, "error", err, "fga_revoke_failed_dangling_tuple", true)
-		}
 		return nil
 	}
 

@@ -20,6 +20,7 @@ import (
 
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 )
@@ -350,7 +351,9 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 		}
 		resolved, resolveErr := resolver.UsernameByEmail(ctx, sib.Email)
 		if resolveErr != nil {
-			if pkgerrors.IsNotFound(resolveErr) {
+			// A reply that is not a well-formed LF username (#1033) cannot name
+			// the granted user, so it settles the sibling like a miss.
+			if pkgerrors.IsNotFound(resolveErr) || errors.Is(resolveErr, natspkg.ErrMalformedUsername) {
 				continue
 			}
 			return nil, resolveErr
@@ -367,9 +370,7 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 
 // publishKeyContactRemove is the only function that emits a key_contact FGA
 // member_remove. Every caller reaches it through the justification owners
-// (revokeKeyContactPairIfUnjustified or revokeKeyContactGrantIfNoLongerLive),
-// except the CDC legacy unindexed fallback, which publishes a knowingly
-// unaddressable remove.
+// (revokeKeyContactPairIfUnjustified or revokeKeyContactGrantIfNoLongerLive).
 func publishKeyContactRemove(ctx context.Context, p port.MemberPublisher, req keyContactPairRevoke) error {
 	msg := BuildKeyContactFGARemoveMessage(req.membershipUID, req.username)
 	if err := p.Access(ctx, fgaconstants.GenericMemberRemoveSubject, msg); err != nil {

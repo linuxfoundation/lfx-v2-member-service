@@ -6,6 +6,7 @@ package nats
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"strings"
 
@@ -40,11 +41,37 @@ func (u *userReader) UsernameByEmail(ctx context.Context, email string) (string,
 	return parseUsernameByEmailResponse(email, msg.Data)
 }
 
+// ErrMalformedUsername marks an email_to_username reply that is not a well-formed LF username
+// (#1033). It is carried by an Unexpected, never a NotFound: the reply is not a confirmed miss, so
+// callers must neither grant access from it nor revoke a recorded grant because of it.
+var ErrMalformedUsername = stderrors.New("email_to_username reply is not a well-formed LF username")
+
+// IsWellFormedLFUsername reports whether s can be used as an LF username: non-empty, already
+// trimmed, and free of spaces and '@'. lfx-v1-sync-helper rejects the same values when it syncs
+// usernames (mergedUserRowToV1User in cmd/lfx-v1-sync-helper/lfx_v1_client.go). OpenFGA rejects a
+// user id with a space, so that grant can never be written. It accepts an '@', but such a value is
+// usually an email address stored where a username belongs.
+func IsWellFormedLFUsername(s string) bool {
+	return s != "" && s == strings.TrimSpace(s) && !strings.ContainsAny(s, " @")
+}
+
+// malformedUsernameError is an Unexpected that also matches ErrMalformedUsername under errors.Is.
+// The pkg/errors types do not unwrap their cause, so the sentinel is exposed here instead.
+type malformedUsernameError struct {
+	errors.Unexpected
+}
+
+func (e malformedUsernameError) Unwrap() []error {
+	return []error{e.Unexpected, ErrMalformedUsername}
+}
+
 // parseUsernameByEmailResponse parses the auth-service email_to_username reply body. Mirrors
 // parseUserMetadataResponse below: a genuine "no such user" miss envelope (see isUserMissError) →
 // NotFound; an absent/empty body, a non-miss error envelope, or malformed/unparseable JSON →
 // Unexpected (auth-service's documented miss shape is always a JSON envelope, so an empty body is
-// inconclusive, not a confirmed miss); otherwise the body is the plain-text username.
+// inconclusive, not a confirmed miss). A plain-text body is the username only when
+// IsWellFormedLFUsername accepts it; any other body is Unexpected matching ErrMalformedUsername.
+// No error built here carries the reply itself, only the redacted email.
 func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 	body := strings.TrimSpace(string(data))
 	if body == "" {
@@ -57,9 +84,13 @@ func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 		if err := errorMessage.CheckError(body); err != nil {
 			return "", err
 		}
-		return "", errors.NewUnexpected(fmt.Sprintf("unexpected email_to_username success envelope: %s", body))
+		return "", errors.NewUnexpected(fmt.Sprintf("unexpected email_to_username success envelope for email: %s", redaction.RedactEmail(email)))
 	}
 
+	if !IsWellFormedLFUsername(body) {
+		return "", malformedUsernameError{errors.NewUnexpected(
+			fmt.Sprintf("email_to_username reply for email %s is not a well-formed LF username", redaction.RedactEmail(email)))}
+	}
 	return body, nil
 }
 

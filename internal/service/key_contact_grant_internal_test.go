@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	fgatypes "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/types"
@@ -14,6 +15,8 @@ import (
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/mock"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
+	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 )
 
 // funcUsernameResolver implements usernameByEmailResolver with a function, so
@@ -372,6 +375,31 @@ func TestRevokeKeyContactGrantIfNoLongerLive_EmptyLiveUsername_SiblingSameEmailD
 
 	removes := internalRemoveMessages(t, []any{pub.LastAccessData})
 	require.Len(t, removes, 1, "an empty liveUsername must not let a same-email sibling justify the stored pair by direct match")
+	assert.Equal(t, "old-alice", removes[0].Username)
+	assert.Equal(t, []string{"kc-1"}, grants.Deletes)
+}
+
+// TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_StillRevokes
+// covers #1033 on the sibling check: a sibling whose email gets a reply that
+// is not a well-formed LF username cannot be the granted user, so it neither
+// justifies the pair nor makes the scan inconclusive. The revoke proceeds.
+func TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_StillRevokes(t *testing.T) {
+	pub := mock.NewMockMemberPublisher()
+	grants := &mock.MockKeyContactGrantIndex{
+		Entries: map[string]port.KeyContactGrant{
+			"kc-1": {MembershipUID: internalTestMembershipUID, Username: "old-alice", Revision: 1},
+		},
+	}
+	sib := &model.KeyContact{UID: "sib-1", MembershipUID: internalTestMembershipUID, Email: "spaced@example.com", Status: "Active"}
+	users := funcUsernameResolver(func(_ context.Context, _ string) (string, error) {
+		return "", errors.Join(pkgerrors.NewUnexpected("malformed"), natspkg.ErrMalformedUsername)
+	})
+	lister := withEmailResolver(stubSiblingLister{siblings: []*model.KeyContact{sib}}, users)
+
+	require.NoError(t, revokeKeyContactGrantIfNoLongerLive(context.Background(), pub, grants, lister, lister, "kc-1", "", "", reasonEmailUnregistered))
+
+	removes := internalRemoveMessages(t, []any{pub.LastAccessData})
+	require.Len(t, removes, 1, "a malformed sibling reply must not hold the revoke")
 	assert.Equal(t, "old-alice", removes[0].Username)
 	assert.Equal(t, []string{"kc-1"}, grants.Deletes)
 }

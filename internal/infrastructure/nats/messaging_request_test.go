@@ -5,6 +5,7 @@ package nats
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
@@ -99,7 +100,18 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 			wantErr: func(t *testing.T, err error) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err), "an unparseable success envelope must NOT be reported as a miss")
+				assert.NotContains(t, err.Error(), `{"success":true}`, "the error must not carry the raw reply")
 			},
+		},
+		{
+			name:    "username with a space is unexpected and malformed",
+			body:    "john doe",
+			wantErr: requireMalformedUsername("john doe"),
+		},
+		{
+			name:    "username with an @ is unexpected and malformed",
+			body:    "a@b.org",
+			wantErr: requireMalformedUsername("a@b.org"),
 		},
 	}
 
@@ -108,6 +120,43 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 			username, err := parseUsernameByEmailResponse("alice@example.com", []byte(tt.body))
 			tt.wantErr(t, err)
 			assert.Equal(t, tt.wantUsername, username)
+		})
+	}
+}
+
+// requireMalformedUsername asserts the reply was rejected as Unexpected (not a
+// miss) matching ErrMalformedUsername, with neither the reply nor the raw
+// email in the error text.
+func requireMalformedUsername(reply string) func(t *testing.T, err error) {
+	return func(t *testing.T, err error) {
+		require.Error(t, err)
+		assert.False(t, pkgerrors.IsNotFound(err), "a malformed reply is not a confirmed miss")
+		var unexpected pkgerrors.Unexpected
+		assert.ErrorAs(t, err, &unexpected)
+		assert.ErrorIs(t, err, ErrMalformedUsername)
+		assert.NotContains(t, err.Error(), reply, "the error must not carry the raw reply")
+		assert.NotContains(t, err.Error(), "alice@example.com", "the error must not carry the raw email")
+	}
+}
+
+func TestIsWellFormedLFUsername(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"plain username", "jdoe", true},
+		{"username with dot, dash and underscore", "j.doe-x_1", true},
+		{"legacy name longer than 60 characters", strings.Repeat("a", 61), true},
+		{"empty", "", false},
+		{"inner space", "john doe", false},
+		{"leading space", " jdoe", false},
+		{"trailing newline", "jdoe\n", false},
+		{"at sign", "a@b.org", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsWellFormedLFUsername(tt.in))
 		})
 	}
 }
