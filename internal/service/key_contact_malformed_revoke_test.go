@@ -173,3 +173,110 @@ func TestCDCConsumer_ProjectRole_Upsert_Inactive_MalformedReply_RevokesUnrecorde
 		})
 	}
 }
+
+// replyOnce answers the first lookup with the malformed reply and fails every
+// later one, the way auth-service dropping out between two lookups would.
+func replyOnce(reply string) userReaderFunc {
+	answered := false
+	return func(_ context.Context, _ string) (string, error) {
+		if answered {
+			return "", pkgerrors.NewUnexpected("auth-service unreachable")
+		}
+		answered = true
+		return "", natsinf.NewMalformedUsernameError("malformed reply", reply)
+	}
+}
+
+func TestCDCConsumer_ProjectRole_Upsert_Inactive_MalformedReply_SurvivesLaterFailures(t *testing.T) {
+	t.Run("a later lookup failure still revokes", func(t *testing.T) {
+		kc := &model.KeyContact{UID: sfid("kc-at"), MembershipUID: testMembershipUID, Email: oldEmail, Status: constants.RoleStatusInactive}
+		pub := &subjectCapturingPublisher{}
+		consumer := newProjectRoleCDCConsumer(kc, pub,
+			svc.WithCDCUserReader(replyOnce(atSignReply)),
+			svc.WithCDCKeyContactGrantIndex(&mock.MockKeyContactGrantIndex{}),
+			svc.WithCDCKeyContactsByMembershipReader(&mock.MockKeyContactsByMembershipReader{}),
+		)
+		replay := &fakeReplayStore{}
+
+		require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", replay))
+
+		assert.Equal(t, []string{atSignReply}, removedUsernames(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages}))
+		assert.NotEmpty(t, replay.savedAll, "a settled revoke must not hold the replay cursor")
+	})
+
+	t.Run("a failed sibling prefetch holds the cursor", func(t *testing.T) {
+		kc := &model.KeyContact{UID: sfid("kc-at"), MembershipUID: testMembershipUID, Email: oldEmail, Status: constants.RoleStatusInactive}
+		pub := &subjectCapturingPublisher{}
+		consumer := newProjectRoleCDCConsumer(kc, pub,
+			svc.WithCDCUserReader(replyReader(map[string]string{oldEmail: atSignReply})),
+			svc.WithCDCKeyContactGrantIndex(&mock.MockKeyContactGrantIndex{}),
+			svc.WithCDCKeyContactsByMembershipReader(&mock.MockKeyContactsByMembershipReader{
+				Err: pkgerrors.NewUnexpected("salesforce unavailable"),
+			}),
+		)
+		replay := &fakeReplayStore{}
+
+		requireAuthorizationRetry(t, consumer, "/data/ProjectRoleChangeEvent", replay)
+
+		assert.Empty(t, removedUsernames(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages}),
+			"nothing is revoked while siblings are unknown")
+	})
+}
+
+func TestCDCConsumer_Asset_Undelete_Inactive_MalformedReply_RevokesFromFirstLookup(t *testing.T) {
+	membershipUID := sfid("pm-inactive-malformed")
+	pub := &subjectCapturingPublisher{}
+	replay := &fakeReplayStore{}
+	consumer := newTestCDCConsumer(
+		&fakeCDCSubscriber{events: []model.CDCEvent{{
+			Entity: "Asset", ChangeType: model.CDCChangeUndelete,
+			RecordIDs: []string{membershipUID}, ReplayID: []byte("inactive-malformed"),
+		}}},
+		&fakeB2BOrgReader{}, &mock.MockCacheInvalidator{}, pub, "",
+		svc.WithCDCMembershipBatchReader(&mock.MockMembershipBatchReader{
+			Memberships: []*model.ProjectMembership{restoredMembership(membershipUID)},
+		}),
+		svc.WithCDCUserReader(replyOnce(atSignReply)),
+		svc.WithCDCKeyContactGrantIndex(&mock.MockKeyContactGrantIndex{}),
+		svc.WithCDCKeyContactsByMembershipReader(&mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{
+			{UID: sfid("kc-at"), MembershipUID: membershipUID, Email: oldEmail, Status: constants.RoleStatusInactive},
+		}}),
+	)
+
+	require.NoError(t, consumer.Run(context.Background(), "/data/AssetChangeEvent", replay))
+
+	removes := removeMessages(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages})
+	require.Len(t, removes, 1)
+	assert.Equal(t, membershipUID, removes[0].UID)
+	assert.Equal(t, atSignReply, removes[0].Username)
+	assert.NotEmpty(t, replay.savedAll)
+}
+
+func TestBackfillRunner_KeyContact_Inactive_MalformedReply_RevokesFromFirstLookup(t *testing.T) {
+	for _, mode := range []string{"full", "repair"} {
+		t.Run(mode, func(t *testing.T) {
+			kc := &model.KeyContact{UID: "001000000000006AAA", ProjectSlug: "my-project", MembershipUID: testMembershipUID,
+				Email: oldEmail, Status: constants.RoleStatusInactive}
+			resolver := mock.NewMockProjectResolver()
+			resolver.SeedProject(model.ProjectInfo{UID: "resolved-uid", Slug: "my-project"})
+			pub := &subjectCapturingPublisher{}
+			runner := svc.NewRunner(&mock.MockBackfillIterator{KeyContacts: [][]*model.KeyContact{{kc}}},
+				mock.NewMockB2BOrgReader(), mock.NewMockProjectMembershipReader(), &seededKCReaderForResolver{kc: kc}, nil, pub, nil, "", resolver,
+				svc.WithUserReader(replyOnce(atSignReply)),
+				svc.WithKeyContactGrantIndex(&mock.MockKeyContactGrantIndex{}),
+				svc.WithRepairStore(&mock.MockCDCRepairStore{}),
+				svc.WithQuotaGauge(&mock.MockSalesforceQuotaGauge{Current: 10, Limit: 100}),
+				svc.WithB2BOrgEligibilityReader(mock.MockB2BOrgEligibilityReader{}))
+
+			req := svc.BackfillRequest{RunID: "r", Type: "key_contact"}
+			if mode == "full" {
+				require.NoError(t, runner.Run(context.Background(), req))
+			} else {
+				runner.RunRepair(context.Background(), req, []port.RepairMarker{{Type: "key_contact", SFID: kc.UID, Revision: 2}})
+			}
+
+			assert.Equal(t, []string{atSignReply}, removedUsernames(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages}))
+			assert.Empty(t, kc.Username, "the malformed value must not reach the indexed document")
+		})
+	}
+}

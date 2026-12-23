@@ -181,12 +181,6 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 	if strings.EqualFold(kc.Status, constants.RoleStatusInactive) {
 		// An inactive contact must never hold a live tuple: revoke any
 		// recorded grant instead of publishing a put.
-		if revocable := revocableContactUsername(ctx, lister, kc); revocable != "" {
-			// A copy: the caller's contact is also indexed and provisioned.
-			own := *kc
-			own.Username = revocable
-			kc = &own
-		}
 		if idx != nil {
 			stored, found, err := idx.Get(ctx, kc.UID)
 			if err != nil {
@@ -286,17 +280,22 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 	return true, recordKeyContactGrant(ctx, p, idx, lister, recheck, kc.UID, kc.MembershipUID, kc.Username)
 }
 
-// revocableContactUsername returns the value a contact without a resolved
-// username may have been granted with before malformed usernames were rejected
-// (#1033), or "". Such a grant may be missing from the index, which leaves the
-// rejected reply as its only address. Use it only to revoke.
-func revocableContactUsername(ctx context.Context, lister membershipKeyContactLister, kc *model.KeyContact) string {
-	resolver, ok := lister.(usernameByEmailResolver)
-	if !ok || kc.Username != "" || kc.Email == "" {
-		return ""
+// withRevocableUsername returns kc carrying revocable as its username when kc
+// is Inactive and unresolved, so publishKeyContactFGA can revoke a grant made
+// before malformed usernames were rejected (#1033). Such a grant may be missing
+// from the index, which leaves the rejected reply as its only address. Pass the
+// value from the caller's own lookup: a second one can fail and lose it.
+//
+// The result is a copy, for the FGA publish only: the caller's contact is also
+// indexed and provisioned. Any other contact is returned unchanged, so the
+// value never reaches a member_put.
+func withRevocableUsername(kc *model.KeyContact, revocable string) *model.KeyContact {
+	if revocable == "" || kc.Username != "" || !strings.EqualFold(kc.Status, constants.RoleStatusInactive) {
+		return kc
 	}
-	_, err := resolver.UsernameByEmail(ctx, kc.Email)
-	return natspkg.RevocableUsername(err)
+	own := *kc
+	own.Username = revocable
+	return &own
 }
 
 // keyContactPairRevoke describes one FGA key_contact pair a caller believes

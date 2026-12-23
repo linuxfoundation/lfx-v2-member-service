@@ -350,11 +350,12 @@ func (o *keyContactWriterOrchestrator) Create(ctx context.Context, in KeyContact
 	}
 
 	// Resolve username, publish indexer, then FGA put.
+	var revocable string
 	var definitiveMiss bool
-	kc.Username, _, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
+	kc.Username, revocable, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
 	PublishKeyContactIndexer(ctx, o.memberPublisher, kc, indexerConstants.ActionCreated)
 	lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
-	PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, kc, lister, lister)
+	PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(kc, revocable), lister, lister)
 	if definitiveMiss {
 		// The email never resolved to a registered account. There is nothing
 		// to revoke on a brand-new contact — no grant was ever published for
@@ -436,7 +437,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		// Paired FGA: put new username first (avoid no-access window), then remove old.
 		var newRevocable string
 		newKC.Username, newRevocable, _ = o.resolveUsernameForContact(ctx, "", newKC.Email)
-		PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, newKC, lister, lister)
+		PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(newKC, newRevocable), lister, lister)
 		// This revoke is intentionally unconditional on the index, even though
 		// PublishKeyContactFGA's recordKeyContactGrant also revokes a superseded
 		// grant when the index already holds one — a duplicate member_remove is
@@ -491,8 +492,9 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		newKC.Role = derefOrStr(in.Role, current.Role)
 		newKC.Status = derefOrStr(in.Status, current.Status)
 		lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
+		var revocable string
 		var definitiveMiss bool
-		newKC.Username, _, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
+		newKC.Username, revocable, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
 		if definitiveMiss {
 			// The email no longer resolves to any registered account (e.g. a
 			// rename or deregistration since the last successful grant).
@@ -506,7 +508,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 			// touch, where processKeyContact holds the replay cursor until done.
 			_ = revokeKeyContactGrantIfNoLongerLive(ctx, o.memberPublisher, o.grantIndex, lister, lister, newKC.UID, newKC.Username, "", reasonEmailUnregistered)
 		} else {
-			PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, newKC, lister, lister)
+			PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(newKC, revocable), lister, lister)
 		}
 
 		becomingInactive := strings.EqualFold(newKC.Status, constants.RoleStatusInactive) &&
