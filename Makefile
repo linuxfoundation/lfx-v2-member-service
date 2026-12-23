@@ -17,7 +17,7 @@ HELM_RELEASE_NAME=lfx-v2-member-service
 HELM_NAMESPACE=lfx
 
 # Go
-GO_VERSION := 1.27.4
+GO_VERSION := 1.27.5
 GOOS := linux
 GOARCH := amd64
 GOA_VERSION := v3.25.3
