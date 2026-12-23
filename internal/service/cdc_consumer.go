@@ -2088,6 +2088,7 @@ func (o *CDCConsumer) handleProjectRoleDelete(ctx context.Context, uid string, l
 		reason:        "key contact deleted in Salesforce",
 		flush:         true,
 		recheck:       live,
+		grants:        o.grantIndex,
 	})
 	if outcome == revokeUncertain || outcome == revokeFailed {
 		// Keep the index entry: it is the only record of what still needs
@@ -2144,6 +2145,7 @@ func (o *CDCConsumer) revalidateJustifiedKeyContactPair(ctx context.Context, uid
 		reason:        reason,
 		flush:         true,
 		recheck:       live,
+		grants:        o.grantIndex,
 	})
 	switch outcome {
 	case revokeUncertain, revokeFailed:
@@ -2187,6 +2189,7 @@ func (o *CDCConsumer) revokeKeyContactMarkerOnDelete(ctx context.Context, uid st
 		reason:        "key contact deleted in Salesforce (pending revoke marker)",
 		flush:         true,
 		recheck:       recheck,
+		grants:        o.grantIndex,
 	})
 	if outcome == revokeUncertain || outcome == revokeFailed {
 		return fmt.Errorf("revoke key_contact pending marker for %s: %w",
@@ -2224,6 +2227,7 @@ func (o *CDCConsumer) drainKeyContactMarkerAndDelete(ctx context.Context, uid st
 		reason:        "key contact deleted in Salesforce (draining superseded marker)",
 		flush:         true,
 		recheck:       recheck,
+		grants:        o.grantIndex,
 	})
 	drainFailed := outcome == revokeUncertain || outcome == revokeFailed
 	// justifiedBy came from the batched snapshot scan above: revalidate live

@@ -67,15 +67,16 @@ func (e malformedUsernameError) Unwrap() []error {
 
 // parseUsernameByEmailResponse parses the auth-service email_to_username reply body. Mirrors
 // parseUserMetadataResponse below: a genuine "no such user" miss envelope (see isUserMissError) →
-// NotFound; an absent/empty body, a non-miss error envelope, or malformed/unparseable JSON →
-// Unexpected (auth-service's documented miss shape is always a JSON envelope, so an empty body is
-// inconclusive, not a confirmed miss). A plain-text body is the username only when
-// IsWellFormedLFUsername accepts it; any other body is Unexpected matching ErrMalformedUsername.
+// NotFound; a non-miss error envelope or malformed/unparseable JSON → Unexpected. A plain-text body
+// is the username only when IsWellFormedLFUsername accepts it exactly as sent; any other body,
+// including an empty or padded one, is Unexpected matching ErrMalformedUsername (auth-service's
+// documented miss shape is always a JSON envelope, so an empty body is not a confirmed miss).
 // No error built here carries the reply itself, only the redacted email.
 func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 	body := strings.TrimSpace(string(data))
 	if body == "" {
-		return "", errors.NewUnexpected(fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)))
+		return "", malformedUsernameError{errors.NewUnexpected(
+			fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)))}
 	}
 
 	// Auth-service error responses are JSON objects; success replies are plain-text usernames.
@@ -87,11 +88,12 @@ func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 		return "", errors.NewUnexpected(fmt.Sprintf("unexpected email_to_username success envelope for email: %s", redaction.RedactEmail(email)))
 	}
 
-	if !IsWellFormedLFUsername(body) {
+	username := string(data)
+	if !IsWellFormedLFUsername(username) {
 		return "", malformedUsernameError{errors.NewUnexpected(
 			fmt.Sprintf("email_to_username reply for email %s is not a well-formed LF username", redaction.RedactEmail(email)))}
 	}
-	return body, nil
+	return username, nil
 }
 
 func usernameLookupRequestError(email string, err error) error {

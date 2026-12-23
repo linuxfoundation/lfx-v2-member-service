@@ -53,6 +53,7 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err),
 					"email_to_username's documented miss shape is a JSON envelope; an absent body is inconclusive, not NotFound")
+				assert.ErrorIs(t, err, ErrMalformedUsername)
 			},
 		},
 		{
@@ -62,6 +63,7 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err),
 					"email_to_username's documented miss shape is a JSON envelope; a whitespace-only body is inconclusive, not NotFound")
+				assert.ErrorIs(t, err, ErrMalformedUsername)
 			},
 		},
 		{
@@ -112,6 +114,28 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 			name:    "username with an @ is unexpected and malformed",
 			body:    "a@b.org",
 			wantErr: requireMalformedUsername("a@b.org"),
+		},
+		{
+			name:    "username with a leading space is unexpected and malformed",
+			body:    " jdoe",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name:    "username with a trailing space is unexpected and malformed",
+			body:    "jdoe ",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name:    "username with a trailing newline is unexpected and malformed",
+			body:    "jdoe\n",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name: "padded miss envelope is still a definitive miss",
+			body: " {\"success\":false,\"error\":\"user not found\"}\n",
+			wantErr: func(t *testing.T, err error) {
+				assert.True(t, pkgerrors.IsNotFound(err), "padding around an envelope must not hide the miss, got %v", err)
+			},
 		},
 	}
 

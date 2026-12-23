@@ -210,6 +210,7 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 						reason:        reasonInactiveStatus,
 						flush:         true,
 						recheck:       recheck,
+						grants:        idx,
 					})
 					switch outcome {
 					case revokeUncertain, revokeFailed:
@@ -241,6 +242,7 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 					reason:        reasonInactiveStatus,
 					flush:         true,
 					recheck:       recheck,
+					grants:        idx,
 				})
 				switch outcome {
 				case revokeUncertain, revokeFailed:
@@ -294,6 +296,11 @@ type keyContactPairRevoke struct {
 	// publish. Leave nil when no live reader is available (invite path) or the
 	// caller cannot supply one (revokeSupersededKeyContactGrant).
 	recheck membershipKeyContactLister
+
+	// grants settles a sibling whose email gets a malformed username reply by
+	// that sibling's own recorded grant. Nil when no index is wired; such a
+	// sibling is then skipped.
+	grants port.KeyContactGrantIndex
 }
 
 // keyContactRevokeOutcome reports what revokeKeyContactPairIfUnjustified did.
@@ -324,7 +331,8 @@ var errSiblingUnresolvable = errors.New("live sibling could not be resolved to a
 // nil sibling means not justified. An error means uncertainty and the caller
 // must not revoke. A resolver NotFound error is a definitive miss and does
 // not itself cause uncertainty; an eligible sibling that cannot be checked at
-// all (no resolver wired) does.
+// all (no resolver wired) does. A malformed username reply is settled by the
+// sibling's own recorded grant: only the same pair justifies.
 func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLister, req keyContactPairRevoke) (*model.KeyContact, error) {
 	if lister == nil || req.username == "" {
 		return nil, nil
@@ -351,12 +359,25 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 		}
 		resolved, resolveErr := resolver.UsernameByEmail(ctx, sib.Email)
 		if resolveErr != nil {
-			// A reply that is not a well-formed LF username (#1033) cannot name
-			// the granted user, so it settles the sibling like a miss.
-			if pkgerrors.IsNotFound(resolveErr) || errors.Is(resolveErr, natspkg.ErrMalformedUsername) {
+			if pkgerrors.IsNotFound(resolveErr) {
 				continue
 			}
-			return nil, resolveErr
+			if !errors.Is(resolveErr, natspkg.ErrMalformedUsername) {
+				return nil, resolveErr
+			}
+			// A retry gets the same malformed reply (#1033), so treating it as
+			// uncertain would hold the CDC cursor forever.
+			if req.grants == nil {
+				continue
+			}
+			recorded, found, grantErr := req.grants.Get(ctx, sib.UID)
+			if grantErr != nil {
+				return nil, fmt.Errorf("read recorded grant of key_contact sibling %s: %w", sib.UID, grantErr)
+			}
+			if found && recorded.MembershipUID == req.membershipUID && recorded.Username == req.username {
+				return sib, nil
+			}
+			continue
 		}
 		if resolved == req.username {
 			return sib, nil
@@ -665,6 +686,7 @@ func revokeSupersededKeyContactGrant(ctx context.Context, p port.MemberPublisher
 		reason:        "superseded by a new grant",
 		flush:         true,
 		recheck:       recheck,
+		grants:        idx,
 	})
 	switch outcome {
 	case revokeUncertain:
@@ -678,6 +700,7 @@ func revokeSupersededKeyContactGrant(ctx context.Context, p port.MemberPublisher
 				username:      superseded.Username,
 				excludeUID:    uid,
 				reason:        "superseded by a new grant",
+				grants:        idx,
 			}, justifiedBy)
 			if settleErr != nil {
 				return fmt.Errorf("settle superseded key_contact pair for %s: %w", uid, settleErr)
@@ -792,6 +815,7 @@ func drainKeyContactPendingRevoke(ctx context.Context, p port.MemberPublisher, i
 		reason:        reason,
 		flush:         true,
 		recheck:       recheck,
+		grants:        idx,
 	})
 	switch outcome {
 	case revokeUncertain, revokeFailed:
@@ -803,6 +827,7 @@ func drainKeyContactPendingRevoke(ctx context.Context, p port.MemberPublisher, i
 				username:      marker.Username,
 				excludeUID:    excludeUID,
 				reason:        reason,
+				grants:        idx,
 			}, justifiedBy)
 			if settleErr != nil {
 				return fmt.Errorf("drain key_contact pending revoke marker for %s: %w", excludeUID, settleErr)
@@ -885,6 +910,7 @@ func revokeKeyContactGrantIfNoLongerLive(ctx context.Context, p port.MemberPubli
 		excludeUID:    uid,
 		reason:        reason,
 		flush:         true,
+		grants:        idx,
 	}
 	if liveUsername != "" && stored.Username == liveUsername {
 		req.email = liveEmail

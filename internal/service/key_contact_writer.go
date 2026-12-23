@@ -468,6 +468,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 				reason:        "email changed",
 				flush:         false,
 				recheck:       lister,
+				grants:        o.grantIndex,
 			})
 		}
 		if strings.EqualFold(newKC.Status, constants.RoleStatusInactive) {
@@ -610,6 +611,7 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 			reason:        "key contact deleted (stale indexed pair)",
 			flush:         true,
 			recheck:       lister,
+			grants:        o.grantIndex,
 		})
 		if revokeErr != nil {
 			// The stale pair is unsettled and its only address is the entry
@@ -668,6 +670,7 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 		reason:        "key contact deleted",
 		flush:         true,
 		recheck:       lister,
+		grants:        o.grantIndex,
 	})
 	switch outcome {
 	case revokeFailed, revokeUncertain:
