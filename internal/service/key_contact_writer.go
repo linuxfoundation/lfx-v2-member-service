@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -12,9 +13,11 @@ import (
 	indexerConstants "github.com/linuxfoundation/lfx-v2-indexer-service/pkg/constants"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/etag"
+	"github.com/linuxfoundation/lfx-v2-member-service/pkg/redaction"
 )
 
 // Type aliases expose port interfaces under KC-specific names for use in tests.
@@ -347,11 +350,12 @@ func (o *keyContactWriterOrchestrator) Create(ctx context.Context, in KeyContact
 	}
 
 	// Resolve username, publish indexer, then FGA put.
+	var revocable string
 	var definitiveMiss bool
-	kc.Username, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
+	kc.Username, revocable, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
 	PublishKeyContactIndexer(ctx, o.memberPublisher, kc, indexerConstants.ActionCreated)
 	lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
-	PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, kc, lister, lister)
+	PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(kc, revocable), lister, lister)
 	if definitiveMiss {
 		// The email never resolved to a registered account. There is nothing
 		// to revoke on a brand-new contact — no grant was ever published for
@@ -431,8 +435,9 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		newKC.Role = derefOrStr(in.Role, current.Role)
 		newKC.Status = derefOrStr(in.Status, current.Status)
 		// Paired FGA: put new username first (avoid no-access window), then remove old.
-		newKC.Username, _ = o.resolveUsernameForContact(ctx, "", newKC.Email)
-		PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, newKC, lister, lister)
+		var newRevocable string
+		newKC.Username, newRevocable, _ = o.resolveUsernameForContact(ctx, "", newKC.Email)
+		PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(newKC, newRevocable), lister, lister)
 		// This revoke is intentionally unconditional on the index, even though
 		// PublishKeyContactFGA's recordKeyContactGrant also revokes a superseded
 		// grant when the index already holds one — a duplicate member_remove is
@@ -448,8 +453,11 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		// regardless of whether the index-driven path also ran. It is still
 		// skipped below when a live sibling on the same membership still
 		// holds the old email, since that pair remains justified.
-		oldUsername, oldMiss := o.resolveUsernameForContact(ctx, current.Username, current.Email)
-		if oldUsername != newKC.Username {
+		oldUsername, oldRevocable, oldMiss := o.resolveUsernameForContact(ctx, current.Username, current.Email)
+		oldUsername = cmp.Or(oldUsername, oldRevocable)
+		// Comparing the new address's rejected reply too keeps the permission
+		// when both addresses belong to the same account.
+		if oldUsername != cmp.Or(newKC.Username, newRevocable) {
 			// On a definitive miss current.Email belongs to no account, so it
 			// cannot serve as direct proof that a sibling justifies oldUsername.
 			directEmail := current.Email
@@ -466,6 +474,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 				reason:        "email changed",
 				flush:         false,
 				recheck:       lister,
+				grants:        o.grantIndex,
 			})
 		}
 		if strings.EqualFold(newKC.Status, constants.RoleStatusInactive) {
@@ -483,8 +492,9 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		newKC.Role = derefOrStr(in.Role, current.Role)
 		newKC.Status = derefOrStr(in.Status, current.Status)
 		lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
+		var revocable string
 		var definitiveMiss bool
-		newKC.Username, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
+		newKC.Username, revocable, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
 		if definitiveMiss {
 			// The email no longer resolves to any registered account (e.g. a
 			// rename or deregistration since the last successful grant).
@@ -498,7 +508,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 			// touch, where processKeyContact holds the replay cursor until done.
 			_ = revokeKeyContactGrantIfNoLongerLive(ctx, o.memberPublisher, o.grantIndex, lister, lister, newKC.UID, newKC.Username, "", reasonEmailUnregistered)
 		} else {
-			PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, newKC, lister, lister)
+			PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, withRevocableUsername(newKC, revocable), lister, lister)
 		}
 
 		becomingInactive := strings.EqualFold(newKC.Status, constants.RoleStatusInactive) &&
@@ -564,7 +574,7 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 	// pre-delete, keeps the whole operation retriable as one idempotent unit:
 	// revokes are sibling-checked and durable-address transfers/reasserts are
 	// themselves idempotent, so re-running this block on retry is safe.
-	resolved, _ := o.resolveUsernameForContact(ctx, kc.Username, kc.Email)
+	resolved, revocable, _ := o.resolveUsernameForContact(ctx, kc.Username, kc.Email)
 	username := resolved
 
 	// Read the recorded grant once: it supplies a username fallback when live
@@ -582,6 +592,11 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 		// to, and revoking with it beats skipping the revoke silently.
 		username = grant.Username
 	}
+	// A rejected reply still names a grant made before malformed usernames were
+	// rejected, which may never have been recorded in the index. It must not
+	// replace a recorded username: that would make the recorded grant look
+	// stale and revoke it before the Salesforce delete, which can still fail.
+	username = cmp.Or(username, revocable)
 
 	// The index can describe a different pair than the one about to be revoked
 	// below when an earlier recordKeyContactGrant Put failed (e.g. mid
@@ -608,6 +623,7 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 			reason:        "key contact deleted (stale indexed pair)",
 			flush:         true,
 			recheck:       lister,
+			grants:        o.grantIndex,
 		})
 		if revokeErr != nil {
 			// The stale pair is unsettled and its only address is the entry
@@ -647,15 +663,23 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 	// failed FGA publish does not leave a stale writer/auditor entry.
 	o.revokeOrDowngradeOrgDashboardRole(ctx, kc)
 
+	// Runs before the own-pair revoke, whose failure returns early. Only a
+	// recorded grant can leave username different from revocable.
+	var rejectedErr error
+	if revocable != "" && revocable != username {
+		grant, rejectedErr = o.revokeRejectedUsername(ctx, lister, kc, revocable, grant)
+	}
+
 	// The choke point flushes here so a crash cannot discard a revocation this
 	// call has already reported as done: that confirms the server received the
 	// message, not that OpenFGA converged.
 	// email only justifies a sibling directly when username came from live
-	// resolution, i.e. it is the live identity's own pair. A username copied
-	// from grant.Username after live resolution came up empty must not let a
-	// same-email sibling with a different, now-unregistered LFID justify it.
+	// resolution (a rejected reply included), i.e. it is the live identity's
+	// own pair. A username copied from grant.Username after live resolution
+	// came up empty must not let a same-email sibling with a different,
+	// now-unregistered LFID justify it.
 	pairEmail := ""
-	if resolved != "" {
+	if username == cmp.Or(resolved, revocable) {
 		pairEmail = kc.Email
 	}
 	outcome, justifiedBy, revokeErr := revokeKeyContactPairIfUnjustified(ctx, o.memberPublisher, lister, keyContactPairRevoke{
@@ -666,6 +690,7 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 		reason:        "key contact deleted",
 		flush:         true,
 		recheck:       lister,
+		grants:        o.grantIndex,
 	})
 	switch outcome {
 	case revokeFailed, revokeUncertain:
@@ -755,7 +780,62 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 		}
 	}
 
+	if rejectedErr != nil {
+		return pkgerrors.NewUnexpected("failed to revoke rejected username for deleted key contact", rejectedErr)
+	}
 	return nil
+}
+
+// revokeRejectedUsername revokes a grant for a username rejected as malformed
+// (#1033) that differs from the deleted contact's recorded one. A live sibling
+// with the same rejected reply keeps the grant. No ownership transfer is needed
+// then: the sibling's own reply still addresses the revoke, and recording it
+// would displace the sibling's valid entry.
+//
+// If the revoke fails, the pair becomes the entry's PendingRevoke marker and the
+// updated grant is returned without an error: the caller drains that marker, or
+// leaves it for the CDC delete. An error means no retry address could be saved.
+func (o *keyContactWriterOrchestrator) revokeRejectedUsername(ctx context.Context, lister membershipKeyContactLister, kc *model.KeyContact, rejected string, grant port.KeyContactGrant) (port.KeyContactGrant, error) {
+	_, _, err := revokeKeyContactPairIfUnjustified(ctx, o.memberPublisher, lister, keyContactPairRevoke{
+		membershipUID: kc.MembershipUID,
+		username:      rejected,
+		excludeUID:    kc.UID,
+		email:         kc.Email,
+		reason:        "key contact deleted (rejected username)",
+		flush:         true,
+		recheck:       lister,
+		grants:        o.grantIndex,
+	})
+	if err == nil {
+		return grant, nil
+	}
+
+	marker := port.KeyContactGrantRef{MembershipUID: kc.MembershipUID, Username: rejected}
+	marked := grant
+	marked.PendingRevoke = &marker
+	var markErr error
+	if grant.PendingRevoke != nil && *grant.PendingRevoke != marker {
+		// The entry has one marker slot: settle the earlier pair before reusing it.
+		markErr = drainKeyContactPendingRevoke(ctx, o.memberPublisher, o.grantIndex, lister, lister, kc.UID,
+			*grant.PendingRevoke, "key contact deleted (pending revoke marker before rejected username)")
+	}
+	if markErr == nil {
+		markErr = o.grantIndex.Put(ctx, kc.UID, marked)
+	}
+	if markErr != nil {
+		slog.ErrorContext(ctx, "key contact rejected username revoke failed after delete: no durable retry address for this pair",
+			"uid", kc.UID, "membership_uid", kc.MembershipUID, "error", err, "marker_error", markErr, "manual_recovery_required", true)
+		return grant, errors.Join(err, markErr)
+	}
+
+	// The Put moved the revision the caller's CAS delete depends on. Adopt the
+	// new one only for the entry written here, never for a concurrent grant.
+	stored, found, getErr := o.getGrant(ctx, kc.UID)
+	if getErr == nil && found && stored.MembershipUID == marked.MembershipUID && stored.Username == marked.Username &&
+		stored.PendingRevoke != nil && *stored.PendingRevoke == marker {
+		marked.Revision = stored.Revision
+	}
+	return marked, nil
 }
 
 const legacyAuth0UsernamePrefix = "auth0|"
@@ -763,10 +843,16 @@ const legacyAuth0UsernamePrefix = "auth0|"
 // resolveUsernameForContact returns the resolved username and whether the
 // lookup produced a definitive "no registered account" miss (as opposed to a
 // transport-level failure, which is not evidence the email is unregistered
-// and must not trigger a grant revoke).
-func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Context, currentUsername, email string) (username string, definitiveMiss bool) {
+// and must not trigger a grant revoke). A stored or auth0|-stripped value that
+// is not a well-formed LF username (#1033) is unresolved: username is "" so no
+// grant is made for it. revocable is then the value an earlier version may have
+// granted (natspkg.RevocableValue); use it only to revoke, never to grant.
+func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Context, currentUsername, email string) (username, revocable string, definitiveMiss bool) {
 	if currentUsername != "" && !strings.HasPrefix(currentUsername, legacyAuth0UsernamePrefix) {
-		return currentUsername, false
+		if !natspkg.IsWellFormedLFUsername(currentUsername) {
+			return "", natspkg.RevocableValue(currentUsername), false
+		}
+		return currentUsername, "", false
 	}
 	if email != "" {
 		resolved, err := o.userReader.UsernameByEmail(ctx, email)
@@ -774,18 +860,20 @@ func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Con
 			if pkgerrors.IsNotFound(err) {
 				definitiveMiss = true
 			} else {
+				revocable = natspkg.RevocableUsername(err)
 				slog.WarnContext(ctx, "failed to resolve LFID username for key contact FGA",
-					"email", email, "error", err)
+					"email", redaction.RedactEmail(email), "error", err)
 			}
 		} else if resolved != "" {
-			return resolved, false
+			return resolved, "", false
 		}
 	}
 	// Fallback when lookup is unavailable: strip the legacy auth0| prefix from safe-slug identifiers.
-	if strings.HasPrefix(currentUsername, legacyAuth0UsernamePrefix) {
-		return strings.TrimPrefix(currentUsername, legacyAuth0UsernamePrefix), definitiveMiss
+	if stripped := strings.TrimPrefix(currentUsername, legacyAuth0UsernamePrefix); stripped != currentUsername &&
+		natspkg.IsWellFormedLFUsername(stripped) {
+		return stripped, revocable, definitiveMiss
 	}
-	return "", definitiveMiss
+	return "", revocable, definitiveMiss
 }
 
 // getGrant returns the grant recorded for uid. found reports whether an entry

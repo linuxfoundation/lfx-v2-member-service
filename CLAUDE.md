@@ -20,7 +20,7 @@ The same binary also runs as a **CDC consumer** (`RUN_MODE=consumer`) that subsc
 
 ### Key Technologies
 
-- **Language**: Go 1.27.4+
+- **Language**: Go 1.27.5+
 - **API Framework**: Goa v3 (code generation framework)
 - **Messaging**: NATS with JetStream for KV caching and RPC
 - **Storage**: Eight NATS Key-Value buckets — `membership-cache`, `org-settings`, `member-service-cache`, `pubsub-state`, `cdc-repair`, `org-workspaces`, `org_workspace_projects`, `key-contact-grants`
@@ -221,7 +221,7 @@ Returns HTTP 202 with `{ "run_id": "<uuid>" }` for full/since/targeted runs, or 
 
 ### Go version
 
-This repo targets Go 1.27.x (currently 1.27.4, the latest patch). This
+This repo targets Go 1.27.x (currently 1.27.5, the latest patch). This
 supersedes the Go version policy in the `lfx-megalinter` skill, which targets
 the latest stable minor minus one: don't move `go.mod` back to Go 1.26. Take
 every 1.27.x patch release, and update `go.mod`, `GO_VERSION` in the
@@ -478,7 +478,7 @@ Set `RUN_MODE=consumer` to run as a CDC consumer instead of the HTTP API. The co
 
 ## Org Settings Invite Flow
 
-`OrgSettingsWriter.AddPrincipal` calls `UserReader.UsernameByEmail`: if an LFID exists the entry is accepted immediately; otherwise `InviteSender.SendInvite` is called (best-effort — errors logged, entry still persisted as pending). Same email + same role re-sends the invite in place; different role returns Conflict.
+`OrgSettingsWriter.AddPrincipal` calls `UserReader.UsernameByEmail`: if an LFID exists the entry is accepted immediately; otherwise `InviteSender.SendInvite` is called (best-effort — errors logged, entry still persisted as pending). A reply that is not a well-formed LF username (`ErrMalformedUsername`) also persists a pending entry, but sends no invite. Same email + same role re-sends the invite in place; different role returns Conflict.
 
 `InviteAcceptedService` (`internal/service/invite_accepted.go`) subscribes to `lfx.invite-service.invite_accepted` via `natsinf.SubscribeInviteAccepted` (queue group `"lfx-v2-member-service"`). Events with `resource.type != "b2b_org"` are dropped immediately (no KV access). For org events, `ListSettingsOrgUIDs` scans all org settings; per org, pending entries matching the recipient email are promoted (list-authoritative: email in one list → promote it; email in both → tie-break on `role`; unknown role → skip). Promotes the entries to accepted in-place and republishes FGA + indexer via `OrgSettingsWriter.Update`. Retries up to 3× on CAS Conflict.
 

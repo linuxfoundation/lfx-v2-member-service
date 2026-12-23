@@ -5,6 +5,7 @@ package nats
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
@@ -52,6 +53,7 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err),
 					"email_to_username's documented miss shape is a JSON envelope; an absent body is inconclusive, not NotFound")
+				assert.ErrorIs(t, err, ErrMalformedUsername)
 			},
 		},
 		{
@@ -61,6 +63,7 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err),
 					"email_to_username's documented miss shape is a JSON envelope; a whitespace-only body is inconclusive, not NotFound")
+				assert.ErrorIs(t, err, ErrMalformedUsername)
 			},
 		},
 		{
@@ -99,6 +102,39 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 			wantErr: func(t *testing.T, err error) {
 				require.Error(t, err)
 				assert.False(t, pkgerrors.IsNotFound(err), "an unparseable success envelope must NOT be reported as a miss")
+				assert.NotContains(t, err.Error(), `{"success":true}`, "the error must not carry the raw reply")
+			},
+		},
+		{
+			name:    "username with a space is unexpected and malformed",
+			body:    "john doe",
+			wantErr: requireMalformedUsername("john doe"),
+		},
+		{
+			name:    "username with an @ is unexpected and malformed",
+			body:    "a@b.org",
+			wantErr: requireMalformedUsername("a@b.org"),
+		},
+		{
+			name:    "username with a leading space is unexpected and malformed",
+			body:    " jdoe",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name:    "username with a trailing space is unexpected and malformed",
+			body:    "jdoe ",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name:    "username with a trailing newline is unexpected and malformed",
+			body:    "jdoe\n",
+			wantErr: requireMalformedUsername("jdoe"),
+		},
+		{
+			name: "padded miss envelope is still a definitive miss",
+			body: " {\"success\":false,\"error\":\"user not found\"}\n",
+			wantErr: func(t *testing.T, err error) {
+				assert.True(t, pkgerrors.IsNotFound(err), "padding around an envelope must not hide the miss, got %v", err)
 			},
 		},
 	}
@@ -108,6 +144,74 @@ func TestParseUsernameByEmailResponse(t *testing.T) {
 			username, err := parseUsernameByEmailResponse("alice@example.com", []byte(tt.body))
 			tt.wantErr(t, err)
 			assert.Equal(t, tt.wantUsername, username)
+		})
+	}
+}
+
+// requireMalformedUsername asserts the reply was rejected as Unexpected (not a
+// miss) matching ErrMalformedUsername, with neither the reply nor the raw
+// email in the error text.
+func requireMalformedUsername(reply string) func(t *testing.T, err error) {
+	return func(t *testing.T, err error) {
+		require.Error(t, err)
+		assert.False(t, pkgerrors.IsNotFound(err), "a malformed reply is not a confirmed miss")
+		var unexpected pkgerrors.Unexpected
+		assert.ErrorAs(t, err, &unexpected)
+		assert.ErrorIs(t, err, ErrMalformedUsername)
+		assert.NotContains(t, err.Error(), reply, "the error must not carry the raw reply")
+		assert.NotContains(t, err.Error(), "alice@example.com", "the error must not carry the raw email")
+	}
+}
+
+// TestRevocableUsername covers which rejected replies still name a permission an
+// earlier version could have written: OpenFGA accepts an '@' but never a space.
+func TestRevocableUsername(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{"at sign", "a@b.org", "a@b.org"},
+		{"padded", " jdoe\n", "jdoe"},
+		{"inner space", "john doe", ""},
+		{"inner tab", "john\tdoe", ""},
+		{"empty", "", ""},
+		{"blank", " \n", ""},
+		{"well-formed", "jdoe", ""},
+		{"miss envelope", `{"success":false,"error":"user not found"}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseUsernameByEmailResponse("alice@example.com", []byte(tt.reply))
+			assert.Equal(t, tt.want, RevocableUsername(err))
+		})
+	}
+	assert.Empty(t, RevocableUsername(pkgerrors.NewUnexpected("auth-service unreachable")))
+}
+
+func TestIsWellFormedLFUsername(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"plain username", "jdoe", true},
+		{"username with dot, dash and underscore", "j.doe-x_1", true},
+		{"legacy name longer than 60 characters", strings.Repeat("a", 61), true},
+		{"empty", "", false},
+		{"inner space", "john doe", false},
+		{"leading space", " jdoe", false},
+		{"trailing newline", "jdoe\n", false},
+		{"at sign", "a@b.org", false},
+		{"inner tab", "john\tdoe", false},
+		{"inner newline", "john\ndoe", false},
+		{"inner carriage return", "john\rdoe", false},
+		{"inner form feed", "john\fdoe", false},
+		{"inner vertical tab is accepted by OpenFGA", "john\vdoe", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsWellFormedLFUsername(tt.in))
 		})
 	}
 }

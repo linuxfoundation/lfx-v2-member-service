@@ -6,6 +6,7 @@ package nats
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"strings"
 
@@ -40,15 +41,76 @@ func (u *userReader) UsernameByEmail(ctx context.Context, email string) (string,
 	return parseUsernameByEmailResponse(email, msg.Data)
 }
 
+// ErrMalformedUsername marks an email_to_username reply that is not a well-formed LF username
+// (#1033). It is carried by an Unexpected, never a NotFound: the reply is not a confirmed miss, so
+// callers must neither grant access from it nor revoke a recorded grant because of it.
+var ErrMalformedUsername = stderrors.New("email_to_username reply is not a well-formed LF username")
+
+// openFGAWhitespace is the set OpenFGA rejects inside a user id (`\s` in Go RE2). It is narrower
+// than unicode.IsSpace: OpenFGA accepts a vertical tab and Unicode spaces.
+const openFGAWhitespace = " \t\r\n\f"
+
+// IsWellFormedLFUsername reports whether s can be used as an LF username: non-empty, already
+// trimmed, and free of OpenFGA whitespace and '@'. lfx-v1-sync-helper rejects a space and an '@'
+// when it syncs usernames (mergedUserRowToV1User in cmd/lfx-v1-sync-helper/lfx_v1_client.go).
+// OpenFGA rejects a user id with whitespace, so that grant can never be written. It accepts an '@',
+// but such a value is usually an email address stored where a username belongs.
+func IsWellFormedLFUsername(s string) bool {
+	return s != "" && s == strings.TrimSpace(s) && !strings.ContainsAny(s, openFGAWhitespace+"@")
+}
+
+// malformedUsernameError is an Unexpected that also matches ErrMalformedUsername under errors.Is.
+// The pkg/errors types do not unwrap their cause, so the sentinel is exposed here instead.
+// revocable is the value RevocableUsername returns; the error text never carries it.
+type malformedUsernameError struct {
+	errors.Unexpected
+	revocable string
+}
+
+// NewMalformedUsernameError builds the error for an email_to_username reply that is not a
+// well-formed LF username. message must not contain the reply.
+func NewMalformedUsernameError(message, reply string) error {
+	return malformedUsernameError{Unexpected: errors.NewUnexpected(message), revocable: RevocableValue(reply)}
+}
+
+// RevocableValue returns the user id a grant could have been written with for value before
+// IsWellFormedLFUsername was enforced: the trimmed value, or "" when it still holds whitespace,
+// because OpenFGA never accepted those. The result is only for removing or keeping an existing
+// permission, never for granting a new one.
+func RevocableValue(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if strings.ContainsAny(trimmed, openFGAWhitespace) {
+		return ""
+	}
+	return trimmed
+}
+
+// RevocableUsername returns the RevocableValue of the reply behind err, or "" when err is not a
+// malformed-username error.
+func RevocableUsername(err error) string {
+	var malformed malformedUsernameError
+	if !stderrors.As(err, &malformed) {
+		return ""
+	}
+	return malformed.revocable
+}
+
+func (e malformedUsernameError) Unwrap() []error {
+	return []error{e.Unexpected, ErrMalformedUsername}
+}
+
 // parseUsernameByEmailResponse parses the auth-service email_to_username reply body. Mirrors
 // parseUserMetadataResponse below: a genuine "no such user" miss envelope (see isUserMissError) →
-// NotFound; an absent/empty body, a non-miss error envelope, or malformed/unparseable JSON →
-// Unexpected (auth-service's documented miss shape is always a JSON envelope, so an empty body is
-// inconclusive, not a confirmed miss); otherwise the body is the plain-text username.
+// NotFound; a non-miss error envelope or malformed/unparseable JSON → Unexpected. A plain-text body
+// is the username only when IsWellFormedLFUsername accepts it exactly as sent; any other body,
+// including an empty or padded one, is Unexpected matching ErrMalformedUsername (auth-service's
+// documented miss shape is always a JSON envelope, so an empty body is not a confirmed miss).
+// No error built here carries the reply itself, only the redacted email.
 func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 	body := strings.TrimSpace(string(data))
 	if body == "" {
-		return "", errors.NewUnexpected(fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)))
+		return "", NewMalformedUsernameError(
+			fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)), "")
 	}
 
 	// Auth-service error responses are JSON objects; success replies are plain-text usernames.
@@ -57,10 +119,15 @@ func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 		if err := errorMessage.CheckError(body); err != nil {
 			return "", err
 		}
-		return "", errors.NewUnexpected(fmt.Sprintf("unexpected email_to_username success envelope: %s", body))
+		return "", errors.NewUnexpected(fmt.Sprintf("unexpected email_to_username success envelope for email: %s", redaction.RedactEmail(email)))
 	}
 
-	return body, nil
+	username := string(data)
+	if !IsWellFormedLFUsername(username) {
+		return "", NewMalformedUsernameError(
+			fmt.Sprintf("email_to_username reply for email %s is not a well-formed LF username", redaction.RedactEmail(email)), username)
+	}
+	return username, nil
 }
 
 func usernameLookupRequestError(email string, err error) error {

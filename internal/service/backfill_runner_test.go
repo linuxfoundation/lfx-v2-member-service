@@ -983,6 +983,31 @@ func TestBackfillRunner_KeyContact_TransientLookupFailure_LeavesGrantUntouched(t
 	assert.Empty(t, grants.Deletes, "the recorded grant must survive an inconclusive lookup")
 }
 
+// TestBackfillRunner_KeyContact_MalformedUsername_GrantsNothing covers #1033:
+// a reply that is not a well-formed LF username is unresolved. No member_put,
+// no grant recorded, and it is not a miss, so the recorded grant stays.
+func TestBackfillRunner_KeyContact_MalformedUsername_GrantsNothing(t *testing.T) {
+	kc := &model.KeyContact{UID: "kc-malformed-1", ProjectSlug: "my-project", MembershipUID: "pm-1", B2BOrgUID: "org-1", Email: "spaced@example.com"}
+	resolver := mock.NewMockProjectResolver()
+	resolver.SeedProject(model.ProjectInfo{UID: "resolved-uid", Slug: "my-project"})
+
+	pub := &subjectCapturingPublisher{}
+	recorded := port.KeyContactGrant{MembershipUID: "pm-1", Username: "alice", Revision: 1}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{"kc-malformed-1": recorded}}
+	iter := &mock.MockBackfillIterator{KeyContacts: [][]*model.KeyContact{{kc}}}
+	runner := svc.NewRunner(iter, mock.NewMockB2BOrgReader(), mock.NewMockProjectMembershipReader(), nil, nil, pub, nil, "", resolver,
+		svc.WithUserReader(userReaderFunc(func(_ context.Context, _ string) (string, error) {
+			return "", malformedUsernameErr()
+		})),
+		svc.WithKeyContactGrantIndex(grants), svc.WithB2BOrgEligibilityReader(mock.MockB2BOrgEligibilityReader{}))
+	require.NoError(t, runner.Run(context.Background(), svc.BackfillRequest{RunID: "r", Type: "key_contact"}))
+
+	assert.Empty(t, pub.fgaMessages(t), "a malformed reply must neither grant nor revoke")
+	assert.Empty(t, grants.Puts, "no grant may be recorded for a malformed reply")
+	assert.Empty(t, grants.Deletes, "the recorded grant must stay untouched")
+	assert.Equal(t, recorded, grants.Entries["kc-malformed-1"])
+}
+
 func TestBackfillRunner_KeyContact_TargetedMode_ResolverFailure_PublishesFGAOnly(t *testing.T) {
 	kc := &model.KeyContact{UID: "kc-tgt-1", ProjectSlug: "unknown-slug", MembershipUID: "pm-1", B2BOrgUID: "org-tgt-1", Username: "jdoe"}
 	resolver := mock.NewMockProjectResolver()

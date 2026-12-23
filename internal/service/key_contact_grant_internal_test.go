@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	fgatypes "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/types"
@@ -14,6 +15,8 @@ import (
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/mock"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
+	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 )
 
 // funcUsernameResolver implements usernameByEmailResolver with a function, so
@@ -374,6 +377,100 @@ func TestRevokeKeyContactGrantIfNoLongerLive_EmptyLiveUsername_SiblingSameEmailD
 	require.Len(t, removes, 1, "an empty liveUsername must not let a same-email sibling justify the stored pair by direct match")
 	assert.Equal(t, "old-alice", removes[0].Username)
 	assert.Equal(t, []string{"kc-1"}, grants.Deletes)
+}
+
+// TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_StillRevokes
+// covers #1033 on the sibling check: a sibling whose email gets a reply that
+// is not a well-formed LF username, and that has no recorded grant of its own,
+// neither justifies the pair nor makes the scan inconclusive. The revoke
+// proceeds.
+func TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_StillRevokes(t *testing.T) {
+	pub := mock.NewMockMemberPublisher()
+	grants := &mock.MockKeyContactGrantIndex{
+		Entries: map[string]port.KeyContactGrant{
+			"kc-1": {MembershipUID: internalTestMembershipUID, Username: "old-alice", Revision: 1},
+		},
+	}
+	sib := &model.KeyContact{UID: "sib-1", MembershipUID: internalTestMembershipUID, Email: "spaced@example.com", Status: "Active"}
+	users := funcUsernameResolver(func(_ context.Context, _ string) (string, error) {
+		return "", errors.Join(pkgerrors.NewUnexpected("malformed"), natspkg.ErrMalformedUsername)
+	})
+	lister := withEmailResolver(stubSiblingLister{siblings: []*model.KeyContact{sib}}, users)
+
+	require.NoError(t, revokeKeyContactGrantIfNoLongerLive(context.Background(), pub, grants, lister, lister, "kc-1", "", "", reasonEmailUnregistered))
+
+	removes := internalRemoveMessages(t, []any{pub.LastAccessData})
+	require.Len(t, removes, 1, "a malformed sibling reply must not hold the revoke")
+	assert.Equal(t, "old-alice", removes[0].Username)
+	assert.Equal(t, []string{"kc-1"}, grants.Deletes)
+}
+
+// TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_RecordedGrantDecides
+// covers a malformed sibling reply when the sibling has its own recorded
+// grant: the same pair keeps the shared permission, any other pair does not.
+func TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_RecordedGrantDecides(t *testing.T) {
+	tests := []struct {
+		name        string
+		sibGrant    port.KeyContactGrant
+		wantRevoked bool
+	}{
+		{"same pair", port.KeyContactGrant{MembershipUID: internalTestMembershipUID, Username: "old-alice", Revision: 2}, false},
+		{"other username", port.KeyContactGrant{MembershipUID: internalTestMembershipUID, Username: "bob", Revision: 2}, true},
+		{"other membership", port.KeyContactGrant{MembershipUID: "asset-other", Username: "old-alice", Revision: 2}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pub := mock.NewMockMemberPublisher()
+			grants := &mock.MockKeyContactGrantIndex{
+				Entries: map[string]port.KeyContactGrant{
+					"kc-1":  {MembershipUID: internalTestMembershipUID, Username: "old-alice", Revision: 1},
+					"sib-1": tt.sibGrant,
+				},
+			}
+			sib := &model.KeyContact{UID: "sib-1", MembershipUID: internalTestMembershipUID, Email: "spaced@example.com", Status: "Active"}
+			users := funcUsernameResolver(func(_ context.Context, _ string) (string, error) {
+				return "", errors.Join(pkgerrors.NewUnexpected("malformed"), natspkg.ErrMalformedUsername)
+			})
+			lister := withEmailResolver(stubSiblingLister{siblings: []*model.KeyContact{sib}}, users)
+
+			require.NoError(t, revokeKeyContactGrantIfNoLongerLive(context.Background(), pub, grants, lister, lister, "kc-1", "", "", reasonEmailUnregistered))
+
+			if tt.wantRevoked {
+				removes := internalRemoveMessages(t, []any{pub.LastAccessData})
+				require.Len(t, removes, 1)
+				assert.Equal(t, "old-alice", removes[0].Username)
+			} else {
+				assert.Nil(t, pub.LastAccessData, "the sibling's recorded grant still backs the shared permission")
+			}
+			assert.Equal(t, []string{"kc-1"}, grants.Deletes, "only the caller's own entry clears")
+		})
+	}
+}
+
+// TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_GrantReadFails_Uncertain
+// covers a failed read of the sibling's recorded grant: nothing proves the
+// pair unjustified, so nothing is published and the entry stays for a retry.
+func TestRevokeKeyContactGrantIfNoLongerLive_MalformedSiblingReply_GrantReadFails_Uncertain(t *testing.T) {
+	pub := mock.NewMockMemberPublisher()
+	grants := &mock.MockKeyContactGrantIndex{
+		GetFn: func(_ context.Context, uid string) (port.KeyContactGrant, bool, error) {
+			if uid == "sib-1" {
+				return port.KeyContactGrant{}, false, assert.AnError
+			}
+			return port.KeyContactGrant{MembershipUID: internalTestMembershipUID, Username: "old-alice", Revision: 1}, true, nil
+		},
+	}
+	sib := &model.KeyContact{UID: "sib-1", MembershipUID: internalTestMembershipUID, Email: "spaced@example.com", Status: "Active"}
+	users := funcUsernameResolver(func(_ context.Context, _ string) (string, error) {
+		return "", errors.Join(pkgerrors.NewUnexpected("malformed"), natspkg.ErrMalformedUsername)
+	})
+	lister := withEmailResolver(stubSiblingLister{siblings: []*model.KeyContact{sib}}, users)
+
+	err := revokeKeyContactGrantIfNoLongerLive(context.Background(), pub, grants, lister, lister, "kc-1", "", "", reasonEmailUnregistered)
+
+	require.ErrorIs(t, err, assert.AnError)
+	assert.Nil(t, pub.LastAccessData)
+	assert.Empty(t, grants.Deletes)
 }
 
 // TestRevokeKeyContactGrantIfNoLongerLive_PositiveUsernameMatch_LiveEmailJustifiesBySibling
