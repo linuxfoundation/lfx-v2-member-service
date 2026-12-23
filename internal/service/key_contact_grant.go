@@ -181,6 +181,12 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 	if strings.EqualFold(kc.Status, constants.RoleStatusInactive) {
 		// An inactive contact must never hold a live tuple: revoke any
 		// recorded grant instead of publishing a put.
+		if revocable := revocableContactUsername(ctx, lister, kc); revocable != "" {
+			// A copy: the caller's contact is also indexed and provisioned.
+			own := *kc
+			own.Username = revocable
+			kc = &own
+		}
 		if idx != nil {
 			stored, found, err := idx.Get(ctx, kc.UID)
 			if err != nil {
@@ -280,6 +286,19 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 	return true, recordKeyContactGrant(ctx, p, idx, lister, recheck, kc.UID, kc.MembershipUID, kc.Username)
 }
 
+// revocableContactUsername returns the value a contact without a resolved
+// username may have been granted with before malformed usernames were rejected
+// (#1033), or "". Such a grant may be missing from the index, which leaves the
+// rejected reply as its only address. Use it only to revoke.
+func revocableContactUsername(ctx context.Context, lister membershipKeyContactLister, kc *model.KeyContact) string {
+	resolver, ok := lister.(usernameByEmailResolver)
+	if !ok || kc.Username != "" || kc.Email == "" {
+		return ""
+	}
+	_, err := resolver.UsernameByEmail(ctx, kc.Email)
+	return natspkg.RevocableUsername(err)
+}
+
 // keyContactPairRevoke describes one FGA key_contact pair a caller believes
 // is no longer justified, and how its publish should behave.
 type keyContactPairRevoke struct {
@@ -331,8 +350,9 @@ var errSiblingUnresolvable = errors.New("live sibling could not be resolved to a
 // nil sibling means not justified. An error means uncertainty and the caller
 // must not revoke. A resolver NotFound error is a definitive miss and does
 // not itself cause uncertainty; an eligible sibling that cannot be checked at
-// all (no resolver wired) does. A malformed username reply is settled by the
-// sibling's own recorded grant: only the same pair justifies.
+// all (no resolver wired) does. A malformed username reply justifies the pair
+// when it is the username being revoked; otherwise the sibling's own recorded
+// grant settles it, and only the same pair justifies.
 func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLister, req keyContactPairRevoke) (*model.KeyContact, error) {
 	if lister == nil || req.username == "" {
 		return nil, nil
@@ -364,6 +384,11 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 			}
 			if !errors.Is(resolveErr, natspkg.ErrMalformedUsername) {
 				return nil, resolveErr
+			}
+			if natspkg.RevocableUsername(resolveErr) == req.username {
+				// The sibling holds this same pair from before such replies
+				// were rejected: removing it would strip the sibling's access.
+				return sib, nil
 			}
 			// A retry gets the same malformed reply (#1033), so treating it as
 			// uncertain would hold the CDC cursor forever.

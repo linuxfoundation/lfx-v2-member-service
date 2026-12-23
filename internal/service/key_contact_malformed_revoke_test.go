@@ -1,0 +1,175 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package service_test
+
+import (
+	"context"
+	"testing"
+
+	fgaconstants "github.com/linuxfoundation/lfx-v2-fga-sync/pkg/constants"
+	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
+	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	"github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/mock"
+	natsinf "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
+	svc "github.com/linuxfoundation/lfx-v2-member-service/internal/service"
+	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
+	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// These tests cover permissions written before malformed usernames were
+// rejected (#1033) and never recorded in the grant index: the rejected reply is
+// then the only address left for the revoke.
+
+const (
+	atSignReply = "user@example.org"
+	oldEmail    = "old@example.com"
+	newEmail    = "new@example.com"
+)
+
+// replyReader answers each email with a raw reply, rejecting malformed ones the
+// way the real reader does. An unlisted email is a confirmed miss.
+func replyReader(replies map[string]string) userReaderFunc {
+	return func(_ context.Context, email string) (string, error) {
+		reply, ok := replies[email]
+		if !ok {
+			return "", pkgerrors.NewNotFound("user not found")
+		}
+		if !natsinf.IsWellFormedLFUsername(reply) {
+			return "", natsinf.NewMalformedUsernameError("malformed reply", reply)
+		}
+		return reply, nil
+	}
+}
+
+func removedUsernames(t *testing.T, pub *accessPayloadPublisher) []string {
+	t.Helper()
+	var out []string
+	for _, remove := range removeMessages(t, pub) {
+		assert.Equal(t, testMembershipUID, remove.UID)
+		out = append(out, remove.Username)
+	}
+	return out
+}
+
+func assertNoMemberPut(t *testing.T, pub *accessPayloadPublisher) {
+	t.Helper()
+	assert.NotContains(t, pub.calls(), "access:"+fgaconstants.GenericMemberPutSubject,
+		"a malformed username must never be granted")
+}
+
+func TestKeyContactWriter_Delete_MalformedReply_RevokesUnrecordedGrant(t *testing.T) {
+	sibling := &model.KeyContact{UID: "kc-2", MembershipUID: testMembershipUID, Email: newEmail, Status: "Active"}
+	inactiveSibling := &model.KeyContact{UID: "kc-2", MembershipUID: testMembershipUID, Email: newEmail, Status: constants.RoleStatusInactive}
+	recorded := map[string]port.KeyContactGrant{"kc-1": {MembershipUID: testMembershipUID, Username: "alice", Revision: 1}}
+	tests := []struct {
+		name     string
+		replies  map[string]string
+		grants   map[string]port.KeyContactGrant
+		siblings []*model.KeyContact
+		want     []string
+	}{
+		{name: "at sign", replies: map[string]string{oldEmail: atSignReply}, want: []string{atSignReply}},
+		{name: "padded", replies: map[string]string{oldEmail: " alice\n"}, want: []string{"alice"}},
+		{name: "inner space was never granted", replies: map[string]string{oldEmail: "john doe"}},
+		{name: "recorded pair is revoked too", replies: map[string]string{oldEmail: atSignReply}, grants: recorded,
+			want: []string{"alice", atSignReply}},
+		{name: "live sibling with the same reply keeps it", replies: map[string]string{oldEmail: atSignReply, newEmail: atSignReply},
+			siblings: []*model.KeyContact{sibling}},
+		{name: "live sibling with another reply does not", replies: map[string]string{oldEmail: atSignReply, newEmail: "bob@example.org"},
+			siblings: []*model.KeyContact{sibling}, want: []string{atSignReply}},
+		{name: "inactive sibling does not", replies: map[string]string{oldEmail: atSignReply, newEmail: atSignReply},
+			siblings: []*model.KeyContact{inactiveSibling}, want: []string{atSignReply}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+			pub := &accessPayloadPublisher{}
+			grants := &mock.MockKeyContactGrantIndex{Entries: tt.grants}
+			w := newKCWriterWithSiblingReader(newSeededStorage(current), pub, replyReader(tt.replies), grants,
+				&mock.MockKeyContactsByMembershipReader{Contacts: tt.siblings})
+
+			require.NoError(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{UID: "kc-1", MembershipUID: testMembershipUID}))
+
+			assert.Equal(t, tt.want, removedUsernames(t, pub))
+			assertNoMemberPut(t, pub)
+		})
+	}
+}
+
+func TestKeyContactWriter_Update_EmailChange_MalformedOldReply_RevokesUnrecordedGrant(t *testing.T) {
+	tests := []struct {
+		name     string
+		newReply string
+		want     []string
+	}{
+		{"new address resolves to another account", "bob", []string{atSignReply}},
+		{"new address belongs to the same account", atSignReply, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+			pub := &accessPayloadPublisher{}
+			w := newKCWriterWithSiblingReader(newSeededStorage(current), pub,
+				replyReader(map[string]string{oldEmail: atSignReply, newEmail: tt.newReply}),
+				&mock.MockKeyContactGrantIndex{}, &mock.MockKeyContactsByMembershipReader{})
+
+			email := newEmail
+			updated, err := w.Update(context.Background(), svc.KeyContactUpdateInput{UID: "kc-1", MembershipUID: testMembershipUID, Email: &email})
+
+			require.NoError(t, err)
+			assert.NotEqual(t, atSignReply, updated.Username)
+			assert.Equal(t, tt.want, removedUsernames(t, pub))
+			if tt.newReply == atSignReply {
+				assertNoMemberPut(t, pub)
+			}
+		})
+	}
+}
+
+func TestKeyContactWriter_Update_Deactivated_MalformedReply_RevokesUnrecordedGrant(t *testing.T) {
+	current := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: oldEmail, Status: "Active"}
+	pub := &accessPayloadPublisher{}
+	grants := &mock.MockKeyContactGrantIndex{}
+	w := newKCWriterWithSiblingReader(newSeededStorage(current), pub, replyReader(map[string]string{oldEmail: atSignReply}),
+		grants, &mock.MockKeyContactsByMembershipReader{})
+
+	status := constants.RoleStatusInactive
+	updated, err := w.Update(context.Background(), svc.KeyContactUpdateInput{UID: "kc-1", MembershipUID: testMembershipUID, Status: &status})
+
+	require.NoError(t, err)
+	assert.Empty(t, updated.Username, "the malformed value must not reach the indexed document")
+	assert.Equal(t, []string{atSignReply}, removedUsernames(t, pub))
+	assertNoMemberPut(t, pub)
+	assert.Empty(t, grants.Puts, "a revoke must not record a grant")
+}
+
+func TestCDCConsumer_ProjectRole_Upsert_Inactive_MalformedReply_RevokesUnrecordedGrant(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status string
+		want   []string
+	}{
+		{"inactive", constants.RoleStatusInactive, []string{atSignReply}},
+		{"active is left alone", "Active", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			kc := &model.KeyContact{UID: sfid("kc-at"), MembershipUID: testMembershipUID, Email: oldEmail, Status: tt.status}
+			pub := &subjectCapturingPublisher{}
+			consumer := newProjectRoleCDCConsumer(kc, pub,
+				svc.WithCDCUserReader(replyReader(map[string]string{oldEmail: atSignReply})),
+				svc.WithCDCKeyContactGrantIndex(&mock.MockKeyContactGrantIndex{}),
+				svc.WithCDCKeyContactsByMembershipReader(&mock.MockKeyContactsByMembershipReader{}),
+			)
+			replay := &fakeReplayStore{}
+
+			require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", replay))
+
+			assert.Equal(t, tt.want, removedUsernames(t, &accessPayloadPublisher{accessMsgs: pub.accessMessages}))
+			assert.False(t, pub.hasAccess(fgaconstants.GenericMemberPutSubject), "a malformed username must never be granted")
+			assert.NotEmpty(t, replay.savedAll, "a settled revoke must not hold the replay cursor")
+		})
+	}
+}

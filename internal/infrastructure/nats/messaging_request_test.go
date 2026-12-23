@@ -163,6 +163,32 @@ func requireMalformedUsername(reply string) func(t *testing.T, err error) {
 	}
 }
 
+// TestRevocableUsername covers which rejected replies still name a permission an
+// earlier version could have written: OpenFGA accepts an '@' but never a space.
+func TestRevocableUsername(t *testing.T) {
+	tests := []struct {
+		name  string
+		reply string
+		want  string
+	}{
+		{"at sign", "a@b.org", "a@b.org"},
+		{"padded", " jdoe\n", "jdoe"},
+		{"inner space", "john doe", ""},
+		{"inner tab", "john\tdoe", ""},
+		{"empty", "", ""},
+		{"blank", " \n", ""},
+		{"well-formed", "jdoe", ""},
+		{"miss envelope", `{"success":false,"error":"user not found"}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseUsernameByEmailResponse("alice@example.com", []byte(tt.reply))
+			assert.Equal(t, tt.want, RevocableUsername(err))
+		})
+	}
+	assert.Empty(t, RevocableUsername(pkgerrors.NewUnexpected("auth-service unreachable")))
+}
+
 func TestIsWellFormedLFUsername(t *testing.T) {
 	tests := []struct {
 		name string

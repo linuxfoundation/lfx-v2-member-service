@@ -4,6 +4,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -350,7 +351,7 @@ func (o *keyContactWriterOrchestrator) Create(ctx context.Context, in KeyContact
 
 	// Resolve username, publish indexer, then FGA put.
 	var definitiveMiss bool
-	kc.Username, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
+	kc.Username, _, definitiveMiss = o.resolveUsernameForContact(ctx, "", kc.Email)
 	PublishKeyContactIndexer(ctx, o.memberPublisher, kc, indexerConstants.ActionCreated)
 	lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
 	PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, kc, lister, lister)
@@ -433,7 +434,8 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		newKC.Role = derefOrStr(in.Role, current.Role)
 		newKC.Status = derefOrStr(in.Status, current.Status)
 		// Paired FGA: put new username first (avoid no-access window), then remove old.
-		newKC.Username, _ = o.resolveUsernameForContact(ctx, "", newKC.Email)
+		var newRevocable string
+		newKC.Username, newRevocable, _ = o.resolveUsernameForContact(ctx, "", newKC.Email)
 		PublishKeyContactFGA(ctx, o.memberPublisher, o.grantIndex, newKC, lister, lister)
 		// This revoke is intentionally unconditional on the index, even though
 		// PublishKeyContactFGA's recordKeyContactGrant also revokes a superseded
@@ -450,8 +452,11 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		// regardless of whether the index-driven path also ran. It is still
 		// skipped below when a live sibling on the same membership still
 		// holds the old email, since that pair remains justified.
-		oldUsername, oldMiss := o.resolveUsernameForContact(ctx, current.Username, current.Email)
-		if oldUsername != newKC.Username {
+		oldUsername, oldRevocable, oldMiss := o.resolveUsernameForContact(ctx, current.Username, current.Email)
+		oldUsername = cmp.Or(oldUsername, oldRevocable)
+		// Comparing the new address's rejected reply too keeps the permission
+		// when both addresses belong to the same account.
+		if oldUsername != cmp.Or(newKC.Username, newRevocable) {
 			// On a definitive miss current.Email belongs to no account, so it
 			// cannot serve as direct proof that a sibling justifies oldUsername.
 			directEmail := current.Email
@@ -487,7 +492,7 @@ func (o *keyContactWriterOrchestrator) Update(ctx context.Context, in KeyContact
 		newKC.Status = derefOrStr(in.Status, current.Status)
 		lister := siblingListerFor(o.keyContactsByMembership, o.userReader)
 		var definitiveMiss bool
-		newKC.Username, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
+		newKC.Username, _, definitiveMiss = o.resolveUsernameForContact(ctx, current.Username, newKC.Email)
 		if definitiveMiss {
 			// The email no longer resolves to any registered account (e.g. a
 			// rename or deregistration since the last successful grant).
@@ -567,7 +572,10 @@ func (o *keyContactWriterOrchestrator) Delete(ctx context.Context, in KeyContact
 	// pre-delete, keeps the whole operation retriable as one idempotent unit:
 	// revokes are sibling-checked and durable-address transfers/reasserts are
 	// themselves idempotent, so re-running this block on retry is safe.
-	resolved, _ := o.resolveUsernameForContact(ctx, kc.Username, kc.Email)
+	// A rejected reply still names a grant made before malformed usernames were
+	// rejected, which may never have been recorded in the index.
+	resolved, revocable, _ := o.resolveUsernameForContact(ctx, kc.Username, kc.Email)
+	resolved = cmp.Or(resolved, revocable)
 	username := resolved
 
 	// Read the recorded grant once: it supplies a username fallback when live
@@ -769,14 +777,15 @@ const legacyAuth0UsernamePrefix = "auth0|"
 // lookup produced a definitive "no registered account" miss (as opposed to a
 // transport-level failure, which is not evidence the email is unregistered
 // and must not trigger a grant revoke). A stored or auth0|-stripped value that
-// is not a well-formed LF username (#1033) is unresolved: it returns "" so no
-// grant is made for it.
-func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Context, currentUsername, email string) (username string, definitiveMiss bool) {
+// is not a well-formed LF username (#1033) is unresolved: username is "" so no
+// grant is made for it. revocable is then the value an earlier version may have
+// granted (natspkg.RevocableValue); use it only to revoke, never to grant.
+func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Context, currentUsername, email string) (username, revocable string, definitiveMiss bool) {
 	if currentUsername != "" && !strings.HasPrefix(currentUsername, legacyAuth0UsernamePrefix) {
 		if !natspkg.IsWellFormedLFUsername(currentUsername) {
-			return "", false
+			return "", natspkg.RevocableValue(currentUsername), false
 		}
-		return currentUsername, false
+		return currentUsername, "", false
 	}
 	if email != "" {
 		resolved, err := o.userReader.UsernameByEmail(ctx, email)
@@ -784,19 +793,20 @@ func (o *keyContactWriterOrchestrator) resolveUsernameForContact(ctx context.Con
 			if pkgerrors.IsNotFound(err) {
 				definitiveMiss = true
 			} else {
+				revocable = natspkg.RevocableUsername(err)
 				slog.WarnContext(ctx, "failed to resolve LFID username for key contact FGA",
 					"email", redaction.RedactEmail(email), "error", err)
 			}
 		} else if resolved != "" {
-			return resolved, false
+			return resolved, "", false
 		}
 	}
 	// Fallback when lookup is unavailable: strip the legacy auth0| prefix from safe-slug identifiers.
 	if stripped := strings.TrimPrefix(currentUsername, legacyAuth0UsernamePrefix); stripped != currentUsername &&
 		natspkg.IsWellFormedLFUsername(stripped) {
-		return stripped, definitiveMiss
+		return stripped, revocable, definitiveMiss
 	}
-	return "", definitiveMiss
+	return "", revocable, definitiveMiss
 }
 
 // getGrant returns the grant recorded for uid. found reports whether an entry

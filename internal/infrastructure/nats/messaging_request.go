@@ -57,8 +57,38 @@ func IsWellFormedLFUsername(s string) bool {
 
 // malformedUsernameError is an Unexpected that also matches ErrMalformedUsername under errors.Is.
 // The pkg/errors types do not unwrap their cause, so the sentinel is exposed here instead.
+// revocable is the value RevocableUsername returns; the error text never carries it.
 type malformedUsernameError struct {
 	errors.Unexpected
+	revocable string
+}
+
+// NewMalformedUsernameError builds the error for an email_to_username reply that is not a
+// well-formed LF username. message must not contain the reply.
+func NewMalformedUsernameError(message, reply string) error {
+	return malformedUsernameError{Unexpected: errors.NewUnexpected(message), revocable: RevocableValue(reply)}
+}
+
+// RevocableValue returns the user id a grant could have been written with for value before
+// IsWellFormedLFUsername was enforced: the trimmed value, or "" when it still holds a space,
+// because OpenFGA never accepted those. The result is only for removing or keeping an existing
+// permission, never for granting a new one.
+func RevocableValue(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if strings.ContainsAny(trimmed, " \t\r\n\f") {
+		return ""
+	}
+	return trimmed
+}
+
+// RevocableUsername returns the RevocableValue of the reply behind err, or "" when err is not a
+// malformed-username error.
+func RevocableUsername(err error) string {
+	var malformed malformedUsernameError
+	if !stderrors.As(err, &malformed) {
+		return ""
+	}
+	return malformed.revocable
 }
 
 func (e malformedUsernameError) Unwrap() []error {
@@ -75,8 +105,8 @@ func (e malformedUsernameError) Unwrap() []error {
 func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 	body := strings.TrimSpace(string(data))
 	if body == "" {
-		return "", malformedUsernameError{errors.NewUnexpected(
-			fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)))}
+		return "", NewMalformedUsernameError(
+			fmt.Sprintf("empty email_to_username reply for email: %s", redaction.RedactEmail(email)), "")
 	}
 
 	// Auth-service error responses are JSON objects; success replies are plain-text usernames.
@@ -90,8 +120,8 @@ func parseUsernameByEmailResponse(email string, data []byte) (string, error) {
 
 	username := string(data)
 	if !IsWellFormedLFUsername(username) {
-		return "", malformedUsernameError{errors.NewUnexpected(
-			fmt.Sprintf("email_to_username reply for email %s is not a well-formed LF username", redaction.RedactEmail(email)))}
+		return "", NewMalformedUsernameError(
+			fmt.Sprintf("email_to_username reply for email %s is not a well-formed LF username", redaction.RedactEmail(email)), username)
 	}
 	return username, nil
 }
