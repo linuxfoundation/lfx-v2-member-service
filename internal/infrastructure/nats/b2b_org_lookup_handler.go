@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,9 +37,10 @@ type b2bOrgLookupResponse struct {
 	ID string `json:"id,omitempty"`
 	// LogoURL is the org's Account.Logo_URL__c; omitted when it has none.
 	LogoURL string `json:"logo_url,omitempty"`
-	// PrimaryDomain and DomainAliases are the org's email domains
-	// (Account.Account_Domain__c and Domain_Alias__c), normalized; omitted
-	// when it has none.
+	// PrimaryDomain and DomainAliases are the domains recorded on the Account
+	// (Account_Domain__c and Domain_Alias__c), lowercased and without a
+	// leading "www."; omitted when it has none. They are not verified as
+	// owned by the org, and its writers can change the primary one.
 	PrimaryDomain string   `json:"primary_domain,omitempty"`
 	DomainAliases []string `json:"domain_aliases,omitempty"`
 	Error         string   `json:"error,omitempty"`
@@ -80,7 +82,21 @@ func processB2BOrgLookupRequest(ctx context.Context, data []byte, reader port.B2
 	}
 
 	return b2bOrgLookupResponse{ID: strings.TrimSpace(org.UID), LogoURL: strings.TrimSpace(org.LogoURL),
-		PrimaryDomain: org.PrimaryDomain, DomainAliases: org.DomainAliases}
+		PrimaryDomain: foldLookupDomain(org.PrimaryDomain), DomainAliases: foldLookupDomains(org.DomainAliases)}
+}
+
+func foldLookupDomain(domain string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "www.")
+}
+
+func foldLookupDomains(domains []string) []string {
+	var out []string
+	for _, domain := range domains {
+		if domain = foldLookupDomain(domain); domain != "" && !slices.Contains(out, domain) {
+			out = append(out, domain)
+		}
+	}
+	return out
 }
 
 // SubscribeB2BOrgLookup registers a NATS request/reply subscription on

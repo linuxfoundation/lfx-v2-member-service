@@ -186,7 +186,9 @@ sObject cache → Salesforce Account fetch via `GetB2BOrg`.
 
 `logo_url` is omitted when the Account has no logo. `primary_domain`
 (Account.Account_Domain__c) and `domain_aliases` (Account.Domain_Alias__c) are
-the org's normalized email domains, each omitted when empty.
+the domains recorded on the Account, lowercased and without a leading `www.`, each
+omitted when empty. They are not verified as owned, and org writers can change
+`primary_domain`: do not rely on them alone to authorize.
 
 **Response — not found:**
 

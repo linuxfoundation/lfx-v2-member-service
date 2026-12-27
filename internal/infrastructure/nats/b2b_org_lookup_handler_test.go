@@ -157,7 +157,7 @@ func TestProcessB2BOrgLookupRequest_domains(t *testing.T) {
 		org  model.B2BOrg
 		want string
 	}{
-		{"with domains", model.B2BOrg{UID: "0014100000Te2ovAAB", PrimaryDomain: "example.com", DomainAliases: []string{"example.org"}},
+		{"with domains", model.B2BOrg{UID: "0014100000Te2ovAAB", PrimaryDomain: "WWW.Example.com", DomainAliases: []string{"Example.org", "www.example.org"}},
 			`{"id":"0014100000Te2ovAAB","primary_domain":"example.com","domain_aliases":["example.org"]}`},
 		{"without domains", model.B2BOrg{UID: "0014100000Te2ovAAB"}, `{"id":"0014100000Te2ovAAB"}`},
 	} {
