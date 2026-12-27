@@ -20,7 +20,7 @@ The same binary also runs as a **CDC consumer** (`RUN_MODE=consumer`) that subsc
 
 ### Key Technologies
 
-- **Language**: Go 1.27.4+
+- **Language**: Go 1.27.5+
 - **API Framework**: Goa v3 (code generation framework)
 - **Messaging**: NATS with JetStream for KV caching and RPC
 - **Storage**: Eight NATS Key-Value buckets — `membership-cache`, `org-settings`, `member-service-cache`, `pubsub-state`, `cdc-repair`, `org-workspaces`, `org_workspace_projects`, `key-contact-grants`
@@ -221,7 +221,7 @@ Returns HTTP 202 with `{ "run_id": "<uuid>" }` for full/since/targeted runs, or 
 
 ### Go version
 
-This repo targets Go 1.27.x (currently 1.27.4, the latest patch). This
+This repo targets Go 1.27.x (currently 1.27.5, the latest patch). This
 supersedes the Go version policy in the `lfx-megalinter` skill, which targets
 the latest stable minor minus one: don't move `go.mod` back to Go 1.26. Take
 every 1.27.x patch release, and update `go.mod`, `GO_VERSION` in the
