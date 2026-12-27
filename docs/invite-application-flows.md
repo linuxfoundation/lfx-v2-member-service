@@ -51,6 +51,8 @@ The user has no LFID account yet. An invite is created so the user can register.
 3. Returned `invite_uid` is stored on the entry.
 4. A failure from the invite service is logged and swallowed — entry stays `pending` with an empty `invite_uid`.
 
+When the LFID lookup returns a reply that is not a well-formed LF username (`ErrMalformedUsername`), the entry is still written as `pending`, but no invite is sent: the person may already hold an account that the reply failed to name. The HTTP response is the same as on this path.
+
 **Invite request payload** (`inviteapi.SendInviteRequest`):
 
 | Field | Value |

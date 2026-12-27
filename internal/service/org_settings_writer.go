@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	inviteapi "github.com/linuxfoundation/lfx-v2-invite-service/pkg/api"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/etag"
@@ -337,13 +339,23 @@ func (o *orgSettingsWriterOrchestrator) AddPrincipal(ctx context.Context, in B2B
 	// Branch on LFID lookup. If userReader is wired, check whether the email
 	// already has an LFID; if so, add them as accepted immediately (no invite needed).
 	// NotFound means the email has no LFID yet — fall through to the pending-invite path.
+	// A reply that is not a well-formed LF username (#1033) also leaves a pending
+	// entry, but sends no invite: the person may already hold an account that the
+	// reply failed to name, and the entry grants nothing until it is accepted.
 	// Any other error (transient auth-service outage, network failure, etc.) is returned
 	// to the caller as a 5xx rather than silently creating a spurious pending invite.
 	var username string
+	malformedUsername := false
 	if o.userReader != nil {
 		var usernameErr error
 		username, usernameErr = o.userReader.UsernameByEmail(ctx, email)
-		if usernameErr != nil && !pkgerrors.IsNotFound(usernameErr) {
+		switch {
+		case usernameErr == nil || pkgerrors.IsNotFound(usernameErr):
+		case errors.Is(usernameErr, natspkg.ErrMalformedUsername):
+			slog.WarnContext(ctx, "b2b_org settings: LFID reply is not a well-formed username — adding as pending without an invite",
+				"org_uid", in.OrgUID, "email", redaction.RedactEmail(email))
+			username, malformedUsername = "", true
+		default:
 			return nil, fmt.Errorf("lookup LFID for %s: %w", redaction.RedactEmail(email), usernameErr)
 		}
 	}
@@ -354,7 +366,7 @@ func (o *orgSettingsWriterOrchestrator) AddPrincipal(ctx context.Context, in B2B
 		o.enrichAvatar(ctx, &entry)
 	} else {
 		entry.InviteStatus = model.InviteStatusPending
-		if !in.SuppressNotification {
+		if !in.SuppressNotification && !malformedUsername {
 			entry.InviteUUID = o.sendOrgInvite(ctx, in.OrgUID, email, entry.Name, in.InvitedAs)
 		}
 	}

@@ -568,6 +568,47 @@ func TestOrgSettingsWriter_AddPrincipal_NoLFID_SendsInvite(t *testing.T) {
 	assert.Equal(t, "carol@example.com", sender.calls[0].Recipient.Email)
 }
 
+// TestOrgSettingsWriter_AddPrincipal_MalformedUsername_PendingNoInvite covers
+// #1033: a reply that is not a well-formed LF username takes the NotFound path
+// (a pending entry, same response) but sends no invite, because the person may
+// already hold an account the reply failed to name. The entry carries no
+// username, so the relation sync grants nothing.
+func TestOrgSettingsWriter_AddPrincipal_MalformedUsername_PendingNoInvite(t *testing.T) {
+	store := mock.NewMockB2BOrgSettings()
+	store.Seed(testOrgUID, &model.B2BOrgSettings{UID: testOrgUID}, 1)
+
+	sender := &stubInviteSender{result: port.InviteResult{InviteUID: "unused"}}
+	userReader := userReaderFunc(func(_ context.Context, _ string) (string, error) {
+		return "", malformedUsernameErr()
+	})
+	pub := mock.NewMockMemberPublisher()
+	writer := newOrgSettingsWriterWithNotifier(store, &seedB2BOrgReader{org: &model.B2BOrg{UID: testOrgUID}},
+		pub, userReader, sender, nil)
+
+	result, err := writer.AddPrincipal(context.Background(), svc.B2BOrgSettingsAddPrincipal{
+		OrgUID: testOrgUID, Email: "spaced@example.com", InvitedAs: "writer",
+	})
+
+	require.NoError(t, err, "a malformed reply returns the same success as NotFound")
+	require.Len(t, result.Writers, 1)
+	w := result.Writers[0]
+	assert.Equal(t, model.InviteStatusPending, w.InviteStatus)
+	assert.Empty(t, w.Username, "no username may be stored from a malformed reply")
+	assert.Nil(t, w.AcceptedAt)
+	assert.Empty(t, w.InviteUUID, "no invite was sent")
+	assert.Empty(t, sender.calls, "invite service must not be called for a malformed reply")
+
+	if pub.LastAccessData != nil {
+		fgaMsg, ok := pub.LastAccessData.(fgatypes.GenericFGAMessage)
+		require.True(t, ok, "expected GenericFGAMessage, got %T", pub.LastAccessData)
+		data, ok := fgaMsg.Data.(fgatypes.GenericAccessData)
+		require.True(t, ok)
+		for relation, users := range data.Relations {
+			assert.Empty(t, users, "relation %s must grant nobody for a pending entry", relation)
+		}
+	}
+}
+
 func TestOrgSettingsWriter_AddPrincipal_PendingResendInPlace(t *testing.T) {
 	// An existing pending entry for the same email and same role must be refreshed in-place
 	// (InviteUUID updated, CreatedAt preserved) rather than returning Conflict.

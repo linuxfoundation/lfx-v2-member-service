@@ -983,6 +983,34 @@ func TestKeyContactWriter_Delete_LiveSiblingSharesEmail_SkipsRevokeClearsEntry(t
 		"the deleted contact's own entry must still be cleared — nothing will revisit it")
 }
 
+func TestKeyContactWriter_Delete_MalformedSiblingWithRecordedPair_SkipsRevoke(t *testing.T) {
+	kc := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: "alice@example.com"}
+	pub := &accessPayloadPublisher{}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+		"kc-1": {MembershipUID: testMembershipUID, Username: "alice", Revision: 1},
+		"kc-2": {MembershipUID: testMembershipUID, Username: "alice", Revision: 2},
+	}}
+	siblings := &mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{
+		{UID: "kc-2", MembershipUID: testMembershipUID, Email: "spaced@example.com", Status: "Active"},
+	}}
+
+	w := newKCWriterWithSiblingReader(newSeededStorage(kc), pub,
+		userReaderFunc(func(_ context.Context, email string) (string, error) {
+			if email == "spaced@example.com" {
+				return "", malformedUsernameErr()
+			}
+			return "alice", nil
+		}),
+		grants, siblings)
+
+	require.NoError(t, w.Delete(context.Background(), svc.KeyContactDeleteInput{
+		MembershipUID: testMembershipUID, UID: "kc-1",
+	}))
+
+	assert.Empty(t, removeMessages(t, pub), "the sibling's recorded grant still backs the shared tuple")
+	assert.Equal(t, []string{"kc-1"}, grants.Deletes)
+}
+
 func TestKeyContactWriter_Delete_NoLiveSibling_StillRevokes(t *testing.T) {
 	kc := &model.KeyContact{UID: "kc-1", MembershipUID: testMembershipUID, Email: "alice@example.com"}
 	pub := &accessPayloadPublisher{}
@@ -1052,6 +1080,43 @@ func TestCDCConsumer_ProjectRoleDelete_LiveSiblingResolvesToGrantedUser_SkipsRev
 		"the justified pair must be reasserted with a confirmed put before the entry clears")
 	assert.Equal(t, []string{kcUID}, grants.Deletes,
 		"the deleted contact's own entry must still be cleared — nothing will revisit it")
+}
+
+func TestCDCConsumer_ProjectRoleDelete_MalformedSiblingWithRecordedPair_SkipsRevoke(t *testing.T) {
+	kcUID := sfid("kc-uid-sibmalf")
+	sibUID := sfid("kc-uid-sibmalf2")
+	membershipUID := sfid("asset-sibmalf")
+
+	pub := &subjectCapturingPublisher{}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{
+		kcUID:  {MembershipUID: membershipUID, Username: "jdoe", Revision: 7},
+		sibUID: {MembershipUID: membershipUID, Username: "jdoe", Revision: 8},
+	}}
+	siblings := &mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{
+		{UID: sibUID, MembershipUID: membershipUID, Email: "spaced@example.com", Status: "Active"},
+	}}
+
+	consumer := newTestCDCConsumer(
+		&fakeCDCSubscriber{events: []model.CDCEvent{
+			{Entity: "Project_Role__c", ChangeType: model.CDCChangeDelete, RecordIDs: []string{kcUID}, ReplayID: []byte("rsib3")},
+		}},
+		&fakeB2BOrgReader{},
+		&mock.MockCacheInvalidator{},
+		pub,
+		"",
+		svc.WithCDCKeyContactGrantIndex(grants),
+		svc.WithCDCKeyContactsByMembershipReader(siblings),
+		svc.WithCDCUserReader(&fakeUserReader{err: malformedUsernameErr()}),
+	)
+
+	require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", &fakeReplayStore{}))
+
+	for _, msg := range pub.accessMessages {
+		fgaMsg, ok := msg.(fgatypes.GenericFGAMessage)
+		require.True(t, ok)
+		assert.NotEqual(t, "member_remove", fgaMsg.Operation, "the sibling's recorded grant still backs the shared tuple")
+	}
+	assert.Equal(t, []string{kcUID}, grants.Deletes)
 }
 
 func TestCDCConsumer_ProjectRoleDelete_SiblingScanError_KeepsEntryNoRevoke(t *testing.T) {

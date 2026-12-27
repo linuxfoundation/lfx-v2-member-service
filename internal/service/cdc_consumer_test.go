@@ -24,6 +24,7 @@ import (
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/mock"
+	natsinf "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	svc "github.com/linuxfoundation/lfx-v2-member-service/internal/service"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
@@ -805,48 +806,51 @@ func TestCDCConsumer_ProjectRole_Upsert_WithoutUsername_NoFGAMemberPut(t *testin
 		"FGA member_put must NOT be published for pending contact without username")
 }
 
-func TestCDCConsumer_ProjectRole_Delete_PublishesIndexerAndFGAMemberRemove(t *testing.T) {
-	pub := &subjectCapturingPublisher{}
-	invalidator := &mock.MockCacheInvalidator{}
-
-	consumer := newTestCDCConsumer(
-		&fakeCDCSubscriber{events: []model.CDCEvent{
-			{Entity: "Project_Role__c", ChangeType: model.CDCChangeDelete, RecordIDs: []string{sfid("kc-uid-del")}, ReplayID: []byte("r8")},
+// TestCDCConsumer_ProjectRole_Delete_UnrecordedGrant_PublishesNoRemove covers
+// #2447: with no usable recorded grant there is no username to address the
+// revoke with, and fga-sync rejects a member_remove without one. The delete
+// still tombstones the index and advances the cursor, but sends no remove.
+func TestCDCConsumer_ProjectRole_Delete_UnrecordedGrant_PublishesNoRemove(t *testing.T) {
+	kcUID := sfid("kc-uid-del")
+	for _, tc := range []struct {
+		name   string
+		grants map[string]port.KeyContactGrant
+	}{
+		{"no recorded grant", nil},
+		{"recorded grant with an empty username", map[string]port.KeyContactGrant{
+			kcUID: {MembershipUID: sfid("asset-del"), Username: "", Revision: 2},
 		}},
-		&fakeB2BOrgReader{},
-		invalidator,
-		pub,
-		"",
-	)
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub := &subjectCapturingPublisher{}
+			invalidator := &mock.MockCacheInvalidator{}
+			grants := &mock.MockKeyContactGrantIndex{Entries: tc.grants}
 
-	replay := &fakeReplayStore{}
-	require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", replay))
+			consumer := newTestCDCConsumer(
+				&fakeCDCSubscriber{events: []model.CDCEvent{
+					{Entity: "Project_Role__c", ChangeType: model.CDCChangeDelete, RecordIDs: []string{kcUID}, ReplayID: []byte("r8")},
+				}},
+				&fakeB2BOrgReader{},
+				invalidator,
+				pub,
+				"",
+				svc.WithCDCKeyContactGrantIndex(grants),
+			)
 
-	assert.NotEmpty(t, pub.indexer, "indexer delete must be published")
-	assert.True(t, pub.hasAccess(fgaconstants.GenericMemberRemoveSubject),
-		"FGA member_remove must be published on key_contact delete; access calls: %v", pub.access)
-	assert.Equal(t, 1, invalidator.KeyContactCalls)
-	assert.Equal(t, []byte("r8"), replay.saved)
-	data, isStr := pub.indexerDataIsString(0)
-	assert.True(t, isStr, "key_contact delete data must be a JSON string (object ID), not an object")
-	assert.Equal(t, sfid("kc-uid-del"), data)
+			replay := &fakeReplayStore{}
+			require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", replay))
 
-	// With no recorded grant there is nothing to address the revoke with, so the
-	// remove falls back to the key contact's own UID and an empty username. This
-	// message is knowingly rejected by fga-sync; it is retained only for parity
-	// with the behaviour that predates the grant index.
-	require.NotEmpty(t, pub.accessMessages)
-	removeMsg, ok := pub.accessMessages[0].(fgatypes.GenericFGAMessage)
-	require.True(t, ok)
-	assert.Equal(t, "member_remove", removeMsg.Operation)
-	removeData, ok := removeMsg.Data.(fgatypes.GenericMemberData)
-	require.True(t, ok)
-	assert.Equal(t, sfid("kc-uid-del"), removeData.UID,
-		"index miss must fall back to the key contact's own UID")
-	assert.Empty(t, removeData.Username)
-
-	assert.Zero(t, pub.flushCount,
-		"no grant index is wired, so there is no index entry to flush before clearing")
+			assert.NotEmpty(t, pub.indexer, "indexer delete must be published")
+			data, isStr := pub.indexerDataIsString(0)
+			assert.True(t, isStr, "key_contact delete data must be a JSON string (object ID), not an object")
+			assert.Equal(t, kcUID, data)
+			assert.Equal(t, 1, invalidator.KeyContactCalls)
+			assert.False(t, pub.hasAccess(fgaconstants.GenericMemberRemoveSubject),
+				"no member_remove may be sent without a username; access calls: %v", pub.access)
+			assert.Equal(t, []byte("r8"), replay.saved)
+			assert.Empty(t, grants.Deletes, "nothing was revoked, so nothing is cleared")
+		})
+	}
 }
 
 // TestCDCConsumer_ProjectRole_Delete_UsesGrantIndex covers the bug this index
@@ -2494,6 +2498,46 @@ func TestCDCConsumer_ProjectRole_Upsert_EmailTransientFailure_LeavesGrantUntouch
 	assert.False(t, pub.hasAccess(fgaconstants.GenericMemberRemoveSubject),
 		"a transient lookup failure must not revoke a still-valid grant")
 	assert.Empty(t, grants.Deletes, "the recorded grant must survive an inconclusive lookup")
+}
+
+// malformedUsernameErr has the shape of the reader's reply for a value that
+// is not a well-formed LF username (#1033): an Unexpected matching the
+// sentinel, never a NotFound.
+func malformedUsernameErr() error {
+	return errors.Join(pkgerrors.NewUnexpected("email_to_username reply is malformed"), natsinf.ErrMalformedUsername)
+}
+
+// TestCDCConsumer_ProjectRole_Upsert_MalformedUsername_GrantsNothing covers
+// #1033: a reply that is not a well-formed LF username is unresolved. It must
+// not grant, record or provision anything, and it is not a confirmed miss, so a
+// grant already recorded for the contact stays untouched.
+func TestCDCConsumer_ProjectRole_Upsert_MalformedUsername_GrantsNothing(t *testing.T) {
+	kcUID := sfid("kc-malformed")
+	kc := &model.KeyContact{
+		UID: kcUID, MembershipUID: "pm-malformed",
+		B2BOrgUID: "001000000000009AAA", Email: "spaced@example.com",
+	}
+	pub := &subjectCapturingPublisher{}
+	spy := &spyOrgSettings{}
+	recorded := port.KeyContactGrant{MembershipUID: "pm-malformed", Username: "jdoe", Revision: 1}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{kcUID: recorded}}
+
+	consumer := newProjectRoleCDCConsumer(kc, pub,
+		svc.WithCDCUserReader(&fakeUserReader{err: malformedUsernameErr()}),
+		svc.WithCDCOrgSettings(spy),
+		svc.WithCDCKeyContactGrantIndex(grants),
+	)
+
+	replay := &fakeReplayStore{}
+	require.NoError(t, consumer.Run(context.Background(), "/data/ProjectRoleChangeEvent", replay))
+
+	assert.False(t, pub.hasAccess(fgaconstants.GenericMemberPutSubject), "no member_put for a malformed reply")
+	assert.False(t, pub.hasAccess(fgaconstants.GenericMemberRemoveSubject), "a malformed reply is not a miss: no revoke")
+	assert.Empty(t, grants.Puts, "no grant may be recorded for a malformed reply")
+	assert.Empty(t, grants.Deletes, "the recorded grant must stay untouched")
+	assert.Equal(t, recorded, grants.Entries[kcUID])
+	assert.Empty(t, spy.adds, "no org-dashboard entry for a malformed reply")
+	assert.NotEmpty(t, replay.savedAll, "a malformed reply must not hold the replay cursor")
 }
 
 func TestCDCConsumer_ProjectRole_Upsert_NilUserReader_PreservesExistingBehavior(t *testing.T) {
@@ -5331,6 +5375,50 @@ func TestCDCConsumer_Asset_Undelete_IdentityLookupClassification(t *testing.T) {
 			assert.False(t, pub.hasAccess(fgaconstants.GenericMemberPutSubject))
 		})
 	}
+}
+
+// TestCDCConsumer_Asset_Undelete_MalformedUsername_SkipsContact covers #1033
+// on the restore path: a malformed reply grants and records nothing, leaves a
+// recorded grant untouched, and advances the cursor like a miss, because
+// retrying cannot change the reply.
+func TestCDCConsumer_Asset_Undelete_MalformedUsername_SkipsContact(t *testing.T) {
+	membershipUID := sfid("pm-malformed-restore")
+	kcUID := sfid("kc-malformed-restore")
+	pm := restoredMembership(membershipUID)
+	contacts := &mock.MockKeyContactsByMembershipReader{Contacts: []*model.KeyContact{{
+		UID: kcUID, MembershipUID: membershipUID, Email: "spaced@example.com",
+	}}}
+	recorded := port.KeyContactGrant{MembershipUID: membershipUID, Username: "jdoe", Revision: 1}
+	grants := &mock.MockKeyContactGrantIndex{Entries: map[string]port.KeyContactGrant{kcUID: recorded}}
+	spy := &spyOrgSettings{}
+
+	pub := &subjectCapturingPublisher{}
+	replay := &fakeReplayStore{}
+	consumer := newTestCDCConsumer(
+		&fakeCDCSubscriber{events: []model.CDCEvent{{
+			Entity: "Asset", ChangeType: model.CDCChangeUndelete,
+			RecordIDs: []string{membershipUID}, ReplayID: []byte("malformed-restore"),
+		}}},
+		&fakeB2BOrgReader{},
+		&mock.MockCacheInvalidator{},
+		pub,
+		"",
+		svc.WithCDCMembershipBatchReader(&mock.MockMembershipBatchReader{Memberships: []*model.ProjectMembership{pm}}),
+		svc.WithCDCKeyContactGrantIndex(grants),
+		svc.WithCDCKeyContactsByMembershipReader(contacts),
+		svc.WithCDCUserReader(&fakeUserReader{err: malformedUsernameErr()}),
+		svc.WithCDCOrgSettings(spy),
+	)
+
+	require.NoError(t, consumer.Run(context.Background(), "/data/AssetChangeEvent", replay))
+
+	assert.Equal(t, []byte("malformed-restore"), replay.saved)
+	assert.False(t, pub.hasAccess(fgaconstants.GenericMemberPutSubject), "no member_put for a malformed reply")
+	assert.False(t, pub.hasAccess(fgaconstants.GenericMemberRemoveSubject), "a malformed reply is not a miss: no revoke")
+	assert.Empty(t, grants.Puts, "no grant may be recorded for a malformed reply")
+	assert.Empty(t, grants.Deletes, "the recorded grant must stay untouched")
+	assert.Equal(t, recorded, grants.Entries[kcUID])
+	assert.Empty(t, spy.adds, "no org-dashboard entry for a malformed reply")
 }
 
 // TestCDCConsumer_Undelete_RedeliveredRestoreIsHarmless matches the purge

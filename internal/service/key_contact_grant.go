@@ -20,6 +20,7 @@ import (
 
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/model"
 	"github.com/linuxfoundation/lfx-v2-member-service/internal/domain/port"
+	natspkg "github.com/linuxfoundation/lfx-v2-member-service/internal/infrastructure/nats"
 	"github.com/linuxfoundation/lfx-v2-member-service/pkg/constants"
 	pkgerrors "github.com/linuxfoundation/lfx-v2-member-service/pkg/errors"
 )
@@ -209,6 +210,7 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 						reason:        reasonInactiveStatus,
 						flush:         true,
 						recheck:       recheck,
+						grants:        idx,
 					})
 					switch outcome {
 					case revokeUncertain, revokeFailed:
@@ -240,6 +242,7 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 					reason:        reasonInactiveStatus,
 					flush:         true,
 					recheck:       recheck,
+					grants:        idx,
 				})
 				switch outcome {
 				case revokeUncertain, revokeFailed:
@@ -277,6 +280,24 @@ func publishKeyContactFGA(ctx context.Context, p port.MemberPublisher, idx port.
 	return true, recordKeyContactGrant(ctx, p, idx, lister, recheck, kc.UID, kc.MembershipUID, kc.Username)
 }
 
+// withRevocableUsername returns kc carrying revocable as its username when kc
+// is Inactive and unresolved, so publishKeyContactFGA can revoke a grant made
+// before malformed usernames were rejected (#1033). Such a grant may be missing
+// from the index, which leaves the rejected reply as its only address. Pass the
+// value from the caller's own lookup: a second one can fail and lose it.
+//
+// The result is a copy, for the FGA publish only: the caller's contact is also
+// indexed and provisioned. Any other contact is returned unchanged, so the
+// value never reaches a member_put.
+func withRevocableUsername(kc *model.KeyContact, revocable string) *model.KeyContact {
+	if revocable == "" || kc.Username != "" || !strings.EqualFold(kc.Status, constants.RoleStatusInactive) {
+		return kc
+	}
+	own := *kc
+	own.Username = revocable
+	return &own
+}
+
 // keyContactPairRevoke describes one FGA key_contact pair a caller believes
 // is no longer justified, and how its publish should behave.
 type keyContactPairRevoke struct {
@@ -293,6 +314,11 @@ type keyContactPairRevoke struct {
 	// publish. Leave nil when no live reader is available (invite path) or the
 	// caller cannot supply one (revokeSupersededKeyContactGrant).
 	recheck membershipKeyContactLister
+
+	// grants settles a sibling whose email gets a malformed username reply by
+	// that sibling's own recorded grant. Nil when no index is wired; such a
+	// sibling is then skipped.
+	grants port.KeyContactGrantIndex
 }
 
 // keyContactRevokeOutcome reports what revokeKeyContactPairIfUnjustified did.
@@ -323,7 +349,9 @@ var errSiblingUnresolvable = errors.New("live sibling could not be resolved to a
 // nil sibling means not justified. An error means uncertainty and the caller
 // must not revoke. A resolver NotFound error is a definitive miss and does
 // not itself cause uncertainty; an eligible sibling that cannot be checked at
-// all (no resolver wired) does.
+// all (no resolver wired) does. A malformed username reply justifies the pair
+// when it is the username being revoked; otherwise the sibling's own recorded
+// grant settles it, and only the same pair justifies.
 func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLister, req keyContactPairRevoke) (*model.KeyContact, error) {
 	if lister == nil || req.username == "" {
 		return nil, nil
@@ -353,7 +381,27 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 			if pkgerrors.IsNotFound(resolveErr) {
 				continue
 			}
-			return nil, resolveErr
+			if !errors.Is(resolveErr, natspkg.ErrMalformedUsername) {
+				return nil, resolveErr
+			}
+			if natspkg.RevocableUsername(resolveErr) == req.username {
+				// The sibling holds this same pair from before such replies
+				// were rejected: removing it would strip the sibling's access.
+				return sib, nil
+			}
+			// A retry gets the same malformed reply (#1033), so treating it as
+			// uncertain would hold the CDC cursor forever.
+			if req.grants == nil {
+				continue
+			}
+			recorded, found, grantErr := req.grants.Get(ctx, sib.UID)
+			if grantErr != nil {
+				return nil, fmt.Errorf("read recorded grant of key_contact sibling %s: %w", sib.UID, grantErr)
+			}
+			if found && recorded.MembershipUID == req.membershipUID && recorded.Username == req.username {
+				return sib, nil
+			}
+			continue
 		}
 		if resolved == req.username {
 			return sib, nil
@@ -367,9 +415,7 @@ func keyContactPairJustified(ctx context.Context, lister membershipKeyContactLis
 
 // publishKeyContactRemove is the only function that emits a key_contact FGA
 // member_remove. Every caller reaches it through the justification owners
-// (revokeKeyContactPairIfUnjustified or revokeKeyContactGrantIfNoLongerLive),
-// except the CDC legacy unindexed fallback, which publishes a knowingly
-// unaddressable remove.
+// (revokeKeyContactPairIfUnjustified or revokeKeyContactGrantIfNoLongerLive).
 func publishKeyContactRemove(ctx context.Context, p port.MemberPublisher, req keyContactPairRevoke) error {
 	msg := BuildKeyContactFGARemoveMessage(req.membershipUID, req.username)
 	if err := p.Access(ctx, fgaconstants.GenericMemberRemoveSubject, msg); err != nil {
@@ -664,6 +710,7 @@ func revokeSupersededKeyContactGrant(ctx context.Context, p port.MemberPublisher
 		reason:        "superseded by a new grant",
 		flush:         true,
 		recheck:       recheck,
+		grants:        idx,
 	})
 	switch outcome {
 	case revokeUncertain:
@@ -677,6 +724,7 @@ func revokeSupersededKeyContactGrant(ctx context.Context, p port.MemberPublisher
 				username:      superseded.Username,
 				excludeUID:    uid,
 				reason:        "superseded by a new grant",
+				grants:        idx,
 			}, justifiedBy)
 			if settleErr != nil {
 				return fmt.Errorf("settle superseded key_contact pair for %s: %w", uid, settleErr)
@@ -791,6 +839,7 @@ func drainKeyContactPendingRevoke(ctx context.Context, p port.MemberPublisher, i
 		reason:        reason,
 		flush:         true,
 		recheck:       recheck,
+		grants:        idx,
 	})
 	switch outcome {
 	case revokeUncertain, revokeFailed:
@@ -802,6 +851,7 @@ func drainKeyContactPendingRevoke(ctx context.Context, p port.MemberPublisher, i
 				username:      marker.Username,
 				excludeUID:    excludeUID,
 				reason:        reason,
+				grants:        idx,
 			}, justifiedBy)
 			if settleErr != nil {
 				return fmt.Errorf("drain key_contact pending revoke marker for %s: %w", excludeUID, settleErr)
@@ -884,6 +934,7 @@ func revokeKeyContactGrantIfNoLongerLive(ctx context.Context, p port.MemberPubli
 		excludeUID:    uid,
 		reason:        reason,
 		flush:         true,
+		grants:        idx,
 	}
 	if liveUsername != "" && stored.Username == liveUsername {
 		req.email = liveEmail

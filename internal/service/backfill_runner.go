@@ -455,7 +455,7 @@ func (r *Runner) runType(ctx context.Context, log *slog.Logger, req BackfillRequ
 			for _, kc := range kcs {
 				total++
 				if !req.DryRun {
-					r.resolveKeyContactUsername(ctx, log, kc, live)
+					revocable := r.resolveKeyContactUsername(ctx, log, kc, live)
 					uid, ok := resolveProjectUID(ctx, r.resolver, kc.ProjectSlug, kc.ProjectUID)
 					if ok {
 						kc.ProjectUID = uid
@@ -464,7 +464,7 @@ func (r *Runner) runType(ctx context.Context, log *slog.Logger, req BackfillRequ
 						log.ErrorContext(ctx, "skipping key_contact indexer publish; project_uid unresolved — publishing OpenFGA only",
 							"uid", kc.UID, "slug", kc.ProjectSlug, "publish_failed_for_backfill_repair", true)
 					}
-					PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, kc, lister, live)
+					PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, withRevocableUsername(kc, revocable), lister, live)
 					published++
 				}
 			}
@@ -845,17 +845,17 @@ func (r *Runner) reindexItem(ctx context.Context, log *slog.Logger, req Backfill
 			return outcomeIssued
 		}
 		lister := siblingListerFor(r.keyContactsByMembership, r.userReader)
-		r.resolveKeyContactUsername(ctx, log, kc, lister)
+		revocable := r.resolveKeyContactUsername(ctx, log, kc, lister)
 		resolvedUID, ok := resolveProjectUID(ctx, r.resolver, kc.ProjectSlug, kc.ProjectUID)
 		if !ok {
 			log.ErrorContext(ctx, "skipping key_contact indexer publish; project_uid unresolved — publishing OpenFGA only",
 				"uid", kc.UID, "slug", kc.ProjectSlug, "publish_failed_for_backfill_repair", true)
-			PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, kc, lister, lister)
+			PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, withRevocableUsername(kc, revocable), lister, lister)
 			return outcomeRetry
 		}
 		kc.ProjectUID = resolvedUID
 		indexErr := publishKeyContactIndexer(ctx, r.publisher, kc, indexerConstants.ActionUpdated)
-		_, fgaErr := publishKeyContactFGA(ctx, r.publisher, r.grantIndex, kc, lister, lister)
+		_, fgaErr := publishKeyContactFGA(ctx, r.publisher, r.grantIndex, withRevocableUsername(kc, revocable), lister, lister)
 		return r.confirmPublished(ctx, log, sfType, uid, errors.Join(indexErr, fgaErr))
 
 	case entityTypeB2BOrgSettings:
@@ -1154,7 +1154,7 @@ func (r *Runner) runTargetedKeyContacts(ctx context.Context, log *slog.Logger, r
 			published++
 			continue
 		}
-		r.resolveKeyContactUsername(ctx, log, kc, live)
+		revocable := r.resolveKeyContactUsername(ctx, log, kc, live)
 		uid, ok := resolveProjectUID(ctx, r.resolver, kc.ProjectSlug, kc.ProjectUID)
 		if ok {
 			kc.ProjectUID = uid
@@ -1163,7 +1163,7 @@ func (r *Runner) runTargetedKeyContacts(ctx context.Context, log *slog.Logger, r
 			log.ErrorContext(ctx, "skipping key_contact indexer publish; project_uid unresolved — publishing OpenFGA only",
 				"uid", kc.UID, "slug", kc.ProjectSlug, "publish_failed_for_backfill_repair", true)
 		}
-		PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, kc, lister, live)
+		PublishKeyContactFGA(ctx, r.publisher, r.grantIndex, withRevocableUsername(kc, revocable), lister, live)
 		published++
 	}
 
@@ -1181,9 +1181,11 @@ func (r *Runner) runTargetedKeyContacts(ctx context.Context, log *slog.Logger, r
 // The caller supplies the live sibling lister so each mode keeps its own
 // quota policy: full/filtered runs pass the guarded lister, targeted and
 // single-item repairs pass the unguarded one.
-func (r *Runner) resolveKeyContactUsername(ctx context.Context, log *slog.Logger, kc *model.KeyContact, live membershipKeyContactLister) {
+// It returns the value a malformed reply may have been granted under, for
+// withRevocableUsername, or "".
+func (r *Runner) resolveKeyContactUsername(ctx context.Context, log *slog.Logger, kc *model.KeyContact, live membershipKeyContactLister) (revocable string) {
 	if r.userReader == nil || kc.Username != "" || kc.Email == "" {
-		return
+		return ""
 	}
 	username, err := r.userReader.UsernameByEmail(ctx, kc.Email)
 	if err != nil {
@@ -1198,9 +1200,10 @@ func (r *Runner) resolveKeyContactUsername(ctx context.Context, log *slog.Logger
 			log.WarnContext(ctx, "resolve LFID for key contact failed",
 				"uid", kc.UID, "error", err)
 		}
-		return
+		return natspkg.RevocableUsername(err)
 	}
 	kc.Username = username
+	return ""
 }
 
 // backfillQuotaGuardedLister wraps the LIVE base sibling fetch so each
