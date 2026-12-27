@@ -453,7 +453,7 @@ Implemented in `internal/infrastructure/nats/b2b_org_lookup_handler.go`. Validat
 
 **Request:** `{"id": "<b2b_org uid or 15/18-char Account SFID>"}`
 
-**Response — success:** `{"id": "<canonical 18-char Account SFID>"}`
+**Response — success:** `{"id": "<canonical 18-char Account SFID>", "logo_url": "<Account.Logo_URL__c>", "primary_domain": "example.com", "domain_aliases": ["example.org"]}` (`logo_url`, `primary_domain` and `domain_aliases` omitted when empty)
 
 **Response — not found:** `{"error": "b2b org not found"}`
 

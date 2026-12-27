@@ -78,10 +78,12 @@ Request body (JSON):
 Success response:
 
 ```json
-{"id": "<canonical 18-char Account SFID>", "logo_url": "<Account.Logo_URL__c>"}
+{"id": "<canonical 18-char Account SFID>", "logo_url": "<Account.Logo_URL__c>", "primary_domain": "example.com", "domain_aliases": ["example.org"]}
 ```
 
-`logo_url` is omitted when the Account has no logo.
+`logo_url` is omitted when the Account has no logo. `primary_domain`
+(Account.Account_Domain__c) and `domain_aliases` (Account.Domain_Alias__c) are
+the org's normalized email domains, each omitted when empty.
 
 Error response (not found):
 

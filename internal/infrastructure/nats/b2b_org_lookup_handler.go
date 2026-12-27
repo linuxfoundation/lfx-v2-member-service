@@ -36,7 +36,12 @@ type b2bOrgLookupResponse struct {
 	ID string `json:"id,omitempty"`
 	// LogoURL is the org's Account.Logo_URL__c; omitted when it has none.
 	LogoURL string `json:"logo_url,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// PrimaryDomain and DomainAliases are the org's email domains
+	// (Account.Account_Domain__c and Domain_Alias__c), normalized; omitted
+	// when it has none.
+	PrimaryDomain string   `json:"primary_domain,omitempty"`
+	DomainAliases []string `json:"domain_aliases,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 // processB2BOrgLookupRequest decodes a raw request body and looks up the org by id.
@@ -74,7 +79,8 @@ func processB2BOrgLookupRequest(ctx context.Context, data []byte, reader port.B2
 		return b2bOrgLookupResponse{Error: "b2b org not found"}
 	}
 
-	return b2bOrgLookupResponse{ID: strings.TrimSpace(org.UID), LogoURL: strings.TrimSpace(org.LogoURL)}
+	return b2bOrgLookupResponse{ID: strings.TrimSpace(org.UID), LogoURL: strings.TrimSpace(org.LogoURL),
+		PrimaryDomain: org.PrimaryDomain, DomainAliases: org.DomainAliases}
 }
 
 // SubscribeB2BOrgLookup registers a NATS request/reply subscription on
