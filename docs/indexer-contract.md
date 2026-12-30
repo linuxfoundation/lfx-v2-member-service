@@ -568,4 +568,4 @@ Inbound request/reply subjects handled by this service (see `README.md` and
 | Subject | Purpose |
 | --- | --- |
 | `lfx.member.project-id-map.lookup` | Resolve v2 project UID → Salesforce `Project__c.Id` |
-| `lfx.member.b2b_org_lookup` | Validate `b2b_org` id → canonical 18-char Account SFID, logo URL and email domains |
+| `lfx.member.b2b_org_lookup` | Validate `b2b_org` id → canonical 18-char Account SFID, company name, logo URL and email domains |

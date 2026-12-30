@@ -57,7 +57,7 @@ Key-Value cache to minimise round-trips.
 - **NATS RPC endpoints**: Exposes request/reply subjects so other services can
   resolve identifiers without querying Salesforce directly:
   - `lfx.member.project-id-map.lookup` — v2 project UID → Salesforce `Project__c.Id`
-  - `lfx.member.b2b_org_lookup` — validate a `b2b_org` id and return the canonical 18-char Account SFID, logo URL and email domains
+  - `lfx.member.b2b_org_lookup` — validate a `b2b_org` id and return the canonical 18-char Account SFID, company name, logo URL and email domains
   - `lfx.member.b2b_org_lookup_by_website` — resolve a `b2b_org` by name/website when a caller cannot resolve it directly via `b2b_org_lookup` (also returns the logo URL)
 - **Clean Architecture**: Follows hexagonal architecture with clear separation of
   domain, service, and infrastructure layers.
@@ -181,9 +181,10 @@ sObject cache → Salesforce Account fetch via `GetB2BOrg`.
 **Response — success:**
 
 ```json
-{"id": "<canonical 18-char Account SFID>", "logo_url": "<Account.Logo_URL__c>", "primary_domain": "example.com", "domain_aliases": ["example.org"]}
+{"id": "<canonical 18-char Account SFID>", "name": "<Account.Name>", "logo_url": "<Account.Logo_URL__c>", "primary_domain": "example.com", "domain_aliases": ["example.org"]}
 ```
 
+`name` (the company's display name) is omitted when empty.
 `logo_url` is omitted when the Account has no logo. `primary_domain`
 (Account.Account_Domain__c) and `domain_aliases` (Account.Domain_Alias__c) are
 the domains recorded on the Account, lowercased and without a leading `www.`, each
