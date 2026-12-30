@@ -338,8 +338,9 @@ At least one complete authentication flow must be configured:
 ## Dependency vulnerability scanning
 
 MegaLinter's OSV scan remains blocking. Its bundled Go 1.26-era analyzer cannot
-load this service's Go 1.27 module, so vulnerability findings fall back to version
-matching. Upgrading that analyzer is tracked in
+load this service's Go 1.27 module, so vulnerability findings are matched by
+version, and `.mega-linter.yml` turns call analysis off so that its load error does
+not fail the scan. Upgrading that analyzer is tracked in
 [lfx-self-serve#6097](https://github.com/linuxfoundation/lfx-self-serve/issues/6097);
 do not disable scanning or downgrade the service's Go minor to work around it.
 

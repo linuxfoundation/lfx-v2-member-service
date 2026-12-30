@@ -1,0 +1,13 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+
+# GHSA-fjhj-hvgg-j937: OpenTelemetry-Go OTLP retry budget bypass.
+# OSV lists no fixed version for the base module
+# go.opentelemetry.io/otel/exporters/otlp/otlptrace, so it matches every release,
+# although the advisory says only v1.0.0-RC1 through v1.2.0 were affected.
+# The exporter modules that do have fixes are upgraded in go.mod.
+# Review by 2027-03-31; the entry expires then.
+[[IgnoredVulns]]
+id = "GHSA-fjhj-hvgg-j937"
+ignoreUntil = 2027-03-31
+reason = "No fixed version upstream for base otlptrace (affected only through v1.2.0). Review by 2027-03-31."
