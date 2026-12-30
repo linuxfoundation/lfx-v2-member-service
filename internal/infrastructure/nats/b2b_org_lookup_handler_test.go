@@ -173,3 +173,27 @@ func TestProcessB2BOrgLookupRequest_domains(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessB2BOrgLookupRequest_name(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		org  model.B2BOrg
+		want string
+	}{
+		{"with name", model.B2BOrg{UID: "0014100000Te2ovAAB", Name: " Example Corp "},
+			`{"id":"0014100000Te2ovAAB","name":"Example Corp"}`},
+		{"without name", model.B2BOrg{UID: "0014100000Te2ovAAB"}, `{"id":"0014100000Te2ovAAB"}`},
+		{"blank name", model.B2BOrg{UID: "0014100000Te2ovAAB", Name: "  "}, `{"id":"0014100000Te2ovAAB"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := processB2BOrgLookupRequest(context.Background(), []byte(`{"id":"0014100000Te2ovAAB"}`), stubB2BOrgReader{org: &tc.org})
+			data, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if string(data) != tc.want {
+				t.Fatalf("reply = %s, want %s", data, tc.want)
+			}
+		})
+	}
+}
