@@ -45,3 +45,8 @@ API_SPECTRAL_FILTER_REGEX_EXCLUDE: "gen/"
 FILTER_REGEX_EXCLUDE: '(templates/.*\.yml|templates/.*\.yaml|gen/.*|internal/infrastructure/salesforce/pubsub/proto/.*|api/salesforce/.*|internal/infrastructure/email/templates/.*)'
 KUBERNETES_DIRECTORY: charts/lfx-v2-member-service/templates
 KUBERNETES_HELM_ARGUMENTS: charts/lfx-v2-member-service
+# osv-scanner's Go call analysis is built with Go 1.26 and cannot load this
+# module; its error fails the run even when no vulnerability is left to report.
+# Vulnerabilities are matched by version either way. Remove this once MegaLinter
+# ships a Go 1.27 analyzer.
+REPOSITORY_OSV_SCANNER_ARGUMENTS: --no-call-analysis=go
